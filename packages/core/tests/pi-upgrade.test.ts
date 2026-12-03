@@ -149,7 +149,15 @@ it('keeps system tools and fresh memory after pi 1.0 compaction and a real tool 
       );
       expect(recall).toHaveLength(1);
       expect(JSON.stringify(recall)).toContain('Lin');
+      const author = request.messages.findIndex((message) =>
+        JSON.stringify(message).includes('我叫什么名字？并读取 fixture.txt。')
+      );
+      expect(author).toBeGreaterThan(request.messages.indexOf(recall[0]!));
     }
+    const beforeRead = requests.at(-2)!.messages;
+    const afterRead = requests.at(-1)!.messages;
+    expect(afterRead.slice(0, beforeRead.length)).toEqual(beforeRead);
+    expect(JSON.stringify(afterRead.at(-1))).toContain('UPGRADE_TOOL_SENTINEL');
     await session.close();
     const [info] = await SessionManager.list(harness.dataDir, join(harness.dataDir, 'sessions'));
     expect(await readFile(info!.path, 'utf8')).not.toContain('tachikoma-recalled-memory');

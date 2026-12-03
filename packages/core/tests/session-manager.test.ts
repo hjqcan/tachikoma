@@ -24,6 +24,175 @@ async function collect(events: AsyncIterable<ChatEvent>): Promise<ChatEvent[]> {
 }
 
 describe('pi JSONL session ownership', () => {
+  it('refines one durable preview outside the writing turn; rename suggestions never change history', async () => {
+    const harness = await createFauxHarness();
+    try {
+      const engine = new ChatEngine(
+        {
+          dataDir: harness.dataDir,
+          model: { provider: harness.faux.provider.id, model: 'chat' },
+          memory: false,
+        },
+        { modelRuntime: harness.modelRuntime }
+      );
+      const session = await engine.createSession({ title: '新会话', persistEmpty: true });
+      const opening = '  雾港\n\n' + '🌙'.repeat(40) + ' <开场>';
+      let material = '';
+      harness.faux.setResponses([
+        fauxAssistantMessage('灯塔已熄。'),
+        (context) => {
+          material = JSON.stringify(context.messages);
+          return fauxAssistantMessage('「雾港灯塔的熄灭」');
+        },
+        (context) => {
+          material = JSON.stringify(context.messages);
+          return fauxAssistantMessage('灯塔熄灭之夜');
+        },
+      ]);
+      await drain(session.send(opening));
+      const history = await engine.history(session.id);
+      const preview = session.prepareTitle('新会话', opening);
+      expect(preview.title).toBe('雾港 ' + '🌙'.repeat(37));
+      expect(preview.revision).toBeTruthy();
+      expect(session.prepareTitle(undefined, '')).toEqual(preview);
+      const generated = session.generateTitle('zh-CN', preview.revision);
+      expect(session.generateTitle('zh-CN', preview.revision)).toBe(generated);
+      expect(await generated).toBe('雾港灯塔的熄灭');
+      expect(material).toContain('&lt;开场&gt;');
+      expect(material).not.toContain('灯塔已熄。');
+      expect(await session.generateTitle('zh-CN', preview.revision)).toBeNull();
+      expect(await session.generateTitle('zh-CN')).toBe('灯塔熄灭之夜');
+      expect(material).toContain('灯塔已熄。');
+      expect(session.title).toBe('雾港灯塔的熄灭');
+      expect(harness.faux.state.callCount).toBe(3);
+      expect(await engine.history(session.id)).toEqual(history);
+      await session.close();
+      const restored = await engine.openSession(session.id);
+      expect(restored?.title).toBe('雾港灯塔的熄灭');
+      expect(restored?.prepareTitle('新会话', opening).revision).toBeUndefined();
+      await restored?.close();
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
+  it('preserves identical manual renames and keeps the preview on an unusable title response', async () => {
+    const harness = await createFauxHarness();
+    try {
+      const engine = new ChatEngine(
+        {
+          dataDir: harness.dataDir,
+          model: { provider: harness.faux.provider.id, model: 'chat' },
+          memory: false,
+        },
+        { modelRuntime: harness.modelRuntime }
+      );
+      const draft = '《雾港》 2026/12/3';
+      const session = await engine.createSession({ title: draft, persistEmpty: true });
+      const other = await engine.createSession({ title: draft, persistEmpty: true });
+      let release!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const started = Promise.withResolvers<void>();
+      harness.faux.setResponses([
+        async () => {
+          started.resolve();
+          await pending;
+          return fauxAssistantMessage('不应覆盖');
+        },
+        fauxAssistantMessage('标题：模型的解释'),
+      ]);
+      const preview = session.prepareTitle(draft, '我来起名');
+      const late = session.generateTitle('zh-CN', preview.revision);
+      await started.promise;
+      session.rename('我来起名');
+      release();
+      expect(await late).toBeNull();
+      expect(session.title).toBe('我来起名');
+      session.rename(draft);
+      expect(session.prepareTitle(draft, '另一段').revision).toBeUndefined();
+      const fallback = other.prepareTitle(draft, '第二章的结尾');
+      expect(await other.generateTitle('zh-CN', fallback.revision)).toBeNull();
+      expect(other.title).toBe('第二章的结尾');
+      await session.close();
+      await other.close();
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
+  it('lists named empty sessions and reopens them with an empty history before the first send', async () => {
+    const harness = await createFauxHarness();
+    try {
+      const model = { provider: harness.faux.provider.id, model: 'chat' };
+      const start = () =>
+        new ChatEngine(
+          { dataDir: harness.dataDir, model, memory: false },
+          { modelRuntime: harness.modelRuntime }
+        );
+      const engine = start();
+      const scratch = await engine.createSession();
+      await scratch.close();
+      expect(await engine.listSessions()).toEqual([]);
+      const main = await engine.createSession({ persistEmpty: true });
+      const notes = await engine.createSession({
+        persistEmpty: true,
+        title: 'Notes',
+        thinkingLevel: 'high',
+      });
+      expect(await engine.listSessions()).toHaveLength(2);
+      notes.rename('Research');
+      await main.close();
+      await notes.close();
+
+      const restarted = start();
+      expect(await restarted.listSessions()).toContainEqual(
+        expect.objectContaining({
+          sessionId: notes.id,
+          title: 'Research',
+          messageCount: 0,
+          model,
+          thinkingLevel: 'high',
+          status: 'ready',
+        })
+      );
+      expect(await restarted.history(notes.id)).toEqual([]);
+      const reopened = await restarted.openSession(notes.id);
+      if (!reopened) throw new Error('Empty session missing after restart');
+      expect(reopened.id).toBe(notes.id);
+      harness.faux.setResponses([fauxAssistantMessage('answer')]);
+      const requestedTurnId = crypto.randomUUID();
+      const events = await collect(
+        reopened.send('first real message', { turnId: requestedTurnId })
+      );
+      expect(new Set(events.map((event) => event.turnId))).toEqual(new Set([requestedTurnId]));
+      await reopened.close();
+      expect((await restarted.history(notes.id)).map((event) => event.type)).toEqual([
+        'user_message',
+        'message_start',
+        'message_delta',
+        'message_complete',
+      ]);
+      const sessionsDir = join(harness.dataDir, 'sessions');
+      const filename = (await readdir(sessionsDir)).find((name) => name.includes(notes.id))!;
+      const records = (await readFile(join(sessionsDir, filename), 'utf8'))
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as { type: string; message?: { role: string } });
+      expect(records.filter((r) => r.type === 'session')).toHaveLength(1);
+      expect(
+        records
+          .filter((r) => r.message?.role === 'user' || r.message?.role === 'assistant')
+          .map((r) => r.message!.role)
+      ).toEqual(['user', 'assistant']);
+      expect(await restarted.deleteSession(main.id)).toBeTrue();
+      expect(await restarted.openSession(main.id)).toBeNull();
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
   it('creates v3 JSONL, restores model/thinking provenance, and isolates session models', async () => {
     const harness = await createFauxHarness();
     try {

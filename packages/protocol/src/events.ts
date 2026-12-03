@@ -7,7 +7,7 @@
  */
 
 import { z } from 'zod';
-import { modelRefSchema, memoryStatusSchema, usageSchema } from './dto.ts';
+import { referenceMetaSchema, modelRefSchema, memoryRequestSchema, memoryStatusSchema, usageSchema } from './dto.ts';
 
 const base = {
   sessionId: z.string(),
@@ -28,6 +28,9 @@ export const userMessageEventSchema = z.strictObject({
   ...base,
   type: z.literal('user_message'),
   text: z.string(),
+  memoryRequest: memoryRequestSchema.optional(),
+  requireApproval: z.literal(true).optional(),
+  references: z.array(referenceMetaSchema).optional(),
   attachments: z.array(attachmentMetaSchema).optional(),
 });
 
@@ -86,7 +89,23 @@ export const memoryStatusEventSchema = z.strictObject({
   hasContext: z.boolean().optional(),
   estimatedTokens: z.number().optional(),
   recalled: z.array(recalledMemorySchema).optional(),
+  writeback: z.strictObject({
+    request: memoryRequestSchema.optional(),
+    satisfied: z.boolean().optional(),
+    outcome: z.enum(['committed', 'no_admissible_candidate', 'failed']).optional(),
+    accepted: z.number().int().nonnegative().optional(),
+    rejected: z.number().int().nonnegative().optional(),
+    warnings: z.array(z.string()).optional(),
+  }).optional(),
   error: z.string().optional(),
+});
+
+export const toolInputProgressEventSchema = z.strictObject({
+  ...base,
+  type: z.literal('tool_input_progress'),
+  callId: z.string(),
+  tool: z.string(),
+  characters: z.number().int().positive(),
 });
 
 export const toolCallEventSchema = z.strictObject({
@@ -147,12 +166,28 @@ export const messageCompleteEventSchema = z.strictObject({
 
 export const chatEventWireSchema = z.discriminatedUnion('type', [
   userMessageEventSchema,
+  z.strictObject({
+    ...base,
+    type: z.literal('user_input_requested'),
+    callId: z.string(),
+    // Tool schema limits count Unicode code points. Accept its output without
+    // applying a tighter UTF-16 length limit to supplementary characters.
+    question: z.string().min(1),
+    options: z.array(z.string().min(1)).min(2).max(3),
+  }),
+  z.strictObject({
+    ...base,
+    type: z.literal('user_input_resolved'),
+    callId: z.string(),
+    answer: z.string().min(1).max(8000).nullable(),
+  }),
   messageStartEventSchema,
   messageDeltaEventSchema,
   reasoningDeltaEventSchema,
   retryEventSchema,
   compactionEventSchema,
   memoryStatusEventSchema,
+  toolInputProgressEventSchema,
   toolCallEventSchema,
   toolUpdateEventSchema,
   toolResultEventSchema,

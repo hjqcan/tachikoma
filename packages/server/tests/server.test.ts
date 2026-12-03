@@ -28,6 +28,7 @@ import type {
 
 import type { ServerEnginePort, ServerSessionPort } from '../src/ports';
 import { startTachikomaServer } from '../src/server';
+import { SessionWal } from '../src/wal';
 
 const TOKEN = 'test-token-0123456789';
 
@@ -81,20 +82,32 @@ class FakeSession implements ServerSessionPort {
 
   constructor(readonly id: string) {}
 
+  allowUserInput = false;
+  requireApproval = false;
+  userAnswer: { turnId: string; callId: string; answer: string } | undefined;
   sentImages: { name?: string; mimeType: string; data: string }[][] = [];
 
   async *send(
     text: string,
-    options?: { signal?: AbortSignal; images?: { name?: string; mimeType: string; data: string }[] }
+    options?: {
+      signal?: AbortSignal;
+      turnId?: string;
+      allowUserInput?: boolean;
+      requireApproval?: boolean;
+      images?: { name?: string; mimeType: string; data: string }[];
+    }
   ): AsyncGenerator<ChatEventWire> {
     if (this.sending) {
       throw new Error(`会话 ${this.id} 已有生成在进行中`);
     }
+    this.allowUserInput = options?.allowUserInput === true;
+    this.requireApproval = options?.requireApproval === true;
     if (options?.images) this.sentImages.push(options.images);
     this.sending = true;
     try {
       const events =
-        this.script[this.turn] ?? turnEvents(this.id, `turn-${this.turn + 1}`, `echo:${text}`);
+        this.script[this.turn] ??
+        turnEvents(this.id, options?.turnId ?? `turn-${this.turn + 1}`, `echo:${text}`);
       this.turn += 1;
       for (const event of events) {
         await Bun.sleep(1);
@@ -113,6 +126,10 @@ class FakeSession implements ServerSessionPort {
     return true;
   }
 
+  respondToUserInput(turnId: string, callId: string, answer: string): boolean {
+    this.userAnswer = { turnId, callId, answer };
+    return true;
+  }
   respondToApproval(callId: string, approved: boolean, scope?: 'call' | 'session'): boolean {
     this.approvals.push({ callId, approved, ...(scope ? { scope } : {}) });
     return true;
@@ -418,6 +435,279 @@ describe('sidecar', () => {
     }
   });
 
+  it('按会话和发送编号核对受理记录，同一编号只启动一次回合', async () => {
+    const harness = await startHarness();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    try {
+      const created = await harness.rpc('session.create');
+      const other = await harness.rpc('session.create');
+      if (!created.ok || !other.ok) throw new Error('create failed');
+      const { sessionId } = created.result as SessionSummary;
+      const turnId = crypto.randomUUID();
+      const params = { sessionId, text: '相同正文', turnId };
+      const state = () => harness.rpc('session.recoveryState', { sessionId, turnId });
+      expect(await state()).toMatchObject({
+        ok: true,
+        result: { idleAtSeq: 0, acceptedTurnId: null },
+      });
+      const session = harness.engine.sessions.get(sessionId)!;
+      session.holdTurnOpen = held;
+      expect(await harness.rpc('session.send', params)).toMatchObject({
+        ok: true,
+        result: { turnId },
+      });
+      expect(await state()).toMatchObject({ result: { idleAtSeq: null, acceptedTurnId: turnId } });
+      expect(await harness.rpc('session.send', params)).toMatchObject({
+        ok: true,
+        result: { turnId },
+      });
+      const stream = await harness.ws(sessionId, 0);
+      await stream.waitFor(3);
+      release();
+      expect(await harness.rpc('session.send', params)).toMatchObject({
+        ok: true,
+        result: { turnId },
+      });
+      expect(await state()).toMatchObject({ result: { idleAtSeq: 3, acceptedTurnId: turnId } });
+      const newId = crypto.randomUUID();
+      expect(await harness.rpc('session.send', { ...params, turnId: newId })).toMatchObject({
+        ok: true,
+      });
+      await stream.waitFor(6);
+      expect(
+        stream.frames.filter((f) => f.event.type === 'message_start').map((f) => f.event.turnId)
+      ).toEqual([turnId, newId]);
+      const reloaded = await SessionWal.load(harness.dataDir, sessionId);
+      expect(reloaded.hasStartedTurn(turnId)).toBe(true);
+      expect(reloaded.hasStartedTurn(newId)).toBe(true);
+      expect(
+        await harness.rpc('session.recoveryState', {
+          sessionId: (other.result as SessionSummary).sessionId,
+          turnId,
+        })
+      ).toMatchObject({ result: { idleAtSeq: 0, acceptedTurnId: null } });
+      stream.close();
+    } finally {
+      release();
+      await harness.stop();
+    }
+  });
+
+  it('未送达的编号可在原会话撤回，迟到的请求不会执行，新编号仍可使用', async () => {
+    const harness = await startHarness();
+    try {
+      const created = await harness.rpc('session.create');
+      const other = await harness.rpc('session.create');
+      if (!created.ok || !other.ok) throw new Error('create failed');
+      const { sessionId } = created.result as SessionSummary;
+      const turnId = crypto.randomUUID();
+      const ref = { sessionId, turnId };
+      await harness.rpc('session.recoveryState', ref);
+      const markerDir = join(harness.dataDir, 'events', sessionId + '.jsonl.discarded');
+      await writeFile(markerDir, 'temporarily unavailable');
+      expect(await harness.rpc('session.resolveSend', ref)).toMatchObject({
+        ok: false,
+        error: { code: 'internal' },
+      });
+      await rm(markerDir);
+      for (let i = 0; i < 2; i++) {
+        expect(await harness.rpc('session.resolveSend', ref)).toMatchObject({
+          ok: true,
+          result: { turnId, status: 'discarded', idleAtSeq: 0 },
+        });
+      }
+      const send = { ...ref, text: '同一段文字' };
+      expect(await harness.rpc('session.send', send)).toMatchObject({
+        ok: false,
+        error: { code: 'conflict' },
+      });
+      expect(await harness.rpc('session.recoveryState', ref)).toMatchObject({
+        result: { acceptedTurnId: null, idleAtSeq: 0 },
+      });
+      const fresh = crypto.randomUUID();
+      expect(await harness.rpc('session.send', { ...send, turnId: fresh })).toMatchObject({
+        result: { turnId: fresh },
+      });
+      expect(
+        await harness.rpc('session.send', {
+          ...send,
+          sessionId: (other.result as SessionSummary).sessionId,
+        })
+      ).toMatchObject({ result: { turnId } });
+      const reopened = await SessionWal.load(harness.dataDir, sessionId);
+      expect(await reopened.isSendDiscarded(turnId)).toBe(true);
+      expect(reopened.hasStartedTurn(turnId)).toBe(false);
+      expect(reopened.hasStartedTurn(fresh)).toBe(true);
+      await reopened.clearFrames();
+      expect(await reopened.isSendDiscarded(turnId)).toBe(true);
+      await harness.rpc('session.delete', { sessionId });
+      expect(await reopened.isSendDiscarded(turnId)).toBe(false);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('首帧落盘失败时没有受理回执或可重放的未存帧', async () => {
+    const harness = await startHarness();
+    try {
+      const created = await harness.rpc('session.create');
+      if (!created.ok) throw new Error('create failed');
+      const { sessionId } = created.result as SessionSummary;
+      const turnId = crypto.randomUUID();
+      await mkdir(join(harness.dataDir, 'events', sessionId + '.jsonl'), { recursive: true });
+      expect(await harness.rpc('session.send', { sessionId, turnId, text: 'held' })).toMatchObject({
+        ok: false,
+      });
+      expect(await harness.rpc('session.recoveryState', { sessionId, turnId })).toMatchObject({
+        ok: true,
+        result: { idleAtSeq: 0, acceptedTurnId: null },
+      });
+      expect(await harness.rpc('session.resolveSend', { sessionId, turnId })).toMatchObject({
+        result: { turnId, status: 'pending', idleAtSeq: null },
+      });
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('恢复游标只在会话空闲时返回，覆盖首次写帧前、发送收尾和手动压缩', async () => {
+    const harness = await startHarness();
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let finishCompaction!: () => void;
+    const compaction = new Promise<void>((resolve) => {
+      finishCompaction = resolve;
+    });
+    try {
+      const created = await harness.rpc('session.create');
+      if (!created.ok) throw new Error('create failed');
+      const { sessionId } = created.result as SessionSummary;
+      const ref = { sessionId };
+      const state = () => harness.rpc('session.recoveryState', ref);
+      const session = harness.engine.sessions.get(sessionId)!;
+      expect(await state()).toMatchObject({ ok: true, result: { idleAtSeq: 0 } });
+      let enter!: () => void;
+      const entered = new Promise<void>((resolve) => {
+        enter = resolve;
+      });
+      const send = session.send.bind(session);
+      let emit!: () => void;
+      const beforeFirst = new Promise<void>((resolve) => {
+        emit = resolve;
+      });
+      session.send = async function* (text, options) {
+        enter();
+        await beforeFirst;
+        yield* send(text, options);
+      };
+      session.holdTurnOpen = hold;
+      const turnId = crypto.randomUUID();
+      const sending = harness.rpc('session.send', { ...ref, turnId, text: 'hello' });
+      await entered;
+      try {
+        expect(await state()).toMatchObject({ result: { idleAtSeq: null } });
+        expect(await harness.rpc('session.recoveryState', { ...ref, turnId })).toMatchObject({
+          result: { idleAtSeq: null, acceptedTurnId: null },
+        });
+        expect(await harness.rpc('session.resolveSend', { ...ref, turnId })).toMatchObject({
+          result: { turnId, status: 'pending', idleAtSeq: null },
+        });
+        expect(await harness.rpc('session.compact', ref)).toMatchObject({
+          error: { code: 'conflict' },
+        });
+      } finally {
+        emit();
+      }
+      expect(await sending).toMatchObject({ ok: true, result: { turnId } });
+      expect(await harness.rpc('session.resolveSend', { ...ref, turnId })).toMatchObject({
+        result: { turnId, status: 'accepted', idleAtSeq: null },
+      });
+      const stream = await harness.ws(sessionId, 0);
+      await stream.waitFor(3);
+      stream.close();
+      expect(await state()).toMatchObject({ result: { idleAtSeq: null } });
+      release();
+      expect(await state()).toMatchObject({ result: { idleAtSeq: 3 } });
+
+      const compact = session.compact.bind(session);
+      let started!: () => void;
+      const compacting = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      session.compact = async () => {
+        started();
+        await compaction;
+        return compact();
+      };
+      const request = harness.rpc('session.compact', ref);
+      await compacting;
+      expect(await state()).toMatchObject({ result: { idleAtSeq: null } });
+      expect(await harness.rpc('session.send', { ...ref, text: 'later' })).toMatchObject({
+        error: { code: 'conflict' },
+      });
+      finishCompaction();
+      expect(await request).toMatchObject({ ok: true });
+      expect(await state()).toMatchObject({ result: { idleAtSeq: 3 } });
+      session.compact = async () => {
+        throw new Error('Nothing to compact');
+      };
+      expect(await harness.rpc('session.compact', ref)).toMatchObject({ ok: false });
+      expect(await state()).toMatchObject({ result: { idleAtSeq: 3 } });
+      session.send = async function* () {
+        yield await Promise.reject(new Error('Invalid upstream model reply'));
+      };
+      expect(await harness.rpc('session.send', { ...ref, text: 'try' })).toMatchObject({
+        error: { code: 'internal' },
+      });
+      expect(await state()).toMatchObject({ result: { idleAtSeq: 3 } });
+      expect(await harness.rpc('session.recoveryState', { sessionId: 'missing' })).toMatchObject({
+        error: { code: 'not_found' },
+      });
+    } finally {
+      release();
+      finishCompaction();
+      await harness.stop();
+    }
+  });
+
+  it('恢复位置取自可重放的最后一帧，兼容旧账本中未识别的尾部事件', async () => {
+    const harness = await startHarness();
+    try {
+      const created = await harness.rpc('session.create');
+      if (!created.ok) throw new Error('create failed');
+      const { sessionId } = created.result as SessionSummary;
+      const turnId = 'old';
+      const events = [
+        { ...baseEvent(sessionId, turnId), type: 'user_message', text: 'old' },
+        ...turnEvents(sessionId, turnId, 'done'),
+        { ...baseEvent(sessionId, turnId), type: 'future_event' },
+      ];
+      const frames = events.map((event, i) =>
+        JSON.stringify({ v: 1, sessionId, seq: i + 1, event })
+      );
+      await mkdir(join(harness.dataDir, 'events'), { recursive: true });
+      await writeFile(
+        join(harness.dataDir, 'events', sessionId + '.jsonl'),
+        frames.join('\n') + '\n'
+      );
+      expect(await harness.rpc('session.recoveryState', { sessionId })).toMatchObject({
+        ok: true,
+        result: { idleAtSeq: 4 },
+      });
+      const stream = await harness.ws(sessionId, 0);
+      await stream.waitFor(4);
+      expect(stream.frames.map((frame) => frame.seq)).toEqual([1, 2, 3, 4]);
+      stream.close();
+    } finally {
+      await harness.stop();
+    }
+  });
+
   it('同会话并发 send 得 conflict', async () => {
     const harness = await startHarness();
     let releaseTurn: (() => void) | undefined;
@@ -496,6 +786,43 @@ describe('sidecar', () => {
       }
     } finally {
       await harness.stop();
+    }
+  });
+
+  it('grants one interactive send and routes a scoped answer only to a live session', async () => {
+    const h = await startHarness();
+    try {
+      const created = await h.rpc('session.create');
+      if (!created.ok) throw new Error('create failed');
+      const { sessionId } = created.result as SessionSummary;
+      const sent = await h.rpc('session.send', { sessionId, text: 'write', allowUserInput: true, requireApproval: true });
+      if (!sent.ok) throw new Error('send failed');
+      const session = h.engine.sessions.get(sessionId);
+      expect(session?.allowUserInput).toBeTrue();
+      expect(session?.requireApproval).toBeTrue();
+      const params = {
+        sessionId,
+        turnId: (sent.result as { turnId: string }).turnId,
+        callId: 'c',
+        answer: 'free text',
+      };
+      expect(
+        await h.rpc('session.respondToUserInput', { ...params, sessionId: 'old' })
+      ).toMatchObject({ ok: true, result: { matched: false } });
+      expect(await h.rpc('session.respondToUserInput', { ...params, answer: '  ' })).toMatchObject({
+        ok: false,
+      });
+      expect(await h.rpc('session.respondToUserInput', params)).toMatchObject({
+        ok: true,
+        result: { matched: true },
+      });
+      expect(session?.userAnswer).toEqual({
+        turnId: params.turnId,
+        callId: 'c',
+        answer: 'free text',
+      });
+    } finally {
+      await h.stop();
     }
   });
 

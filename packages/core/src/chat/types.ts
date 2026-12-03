@@ -1,3 +1,4 @@
+import type { ReferenceMeta, TextReference } from './text-references.ts';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
 import type { ThinkingLevel } from '@earendil-works/pi-agent-core';
 import type { Usage } from '@earendil-works/pi-ai';
@@ -59,7 +60,20 @@ export interface ChatMemoryConfig {
   extractor?: ChatMemoryModelConfig;
 }
 
+export interface ChatContextPolicy {
+  windowTokens: number | null;
+  autoCompact: boolean;
+  thresholdPercent: number;
+  catalogWindow?: number | undefined;
+}
+export interface ChatContextDefaults {
+  fallback: ChatContextPolicy;
+  models: Record<string, ChatContextPolicy>;
+}
+
 export interface ChatEngineConfig {
+  contextDefaults?: ChatContextDefaults;
+
   /**
    * Trusted host callbacks, exclusive opt-in. No built-in tools/workspace/skills in this mode.
    * Callbacks are not sandboxed; the host owns authorization and effect limits.
@@ -127,6 +141,8 @@ export interface ChatWorkspaceState {
 
 export interface ChatSessionInit {
   title?: string;
+  /** Save the empty transcript when a client needs to list or reopen it before its first message. */
+  persistEmpty?: boolean;
   model?: ChatModelRef;
   thinkingLevel?: ChatThinkingLevel;
   /**
@@ -167,8 +183,22 @@ export interface ChatAttachmentMeta {
 }
 
 export interface ChatSendOptions {
+  /** Authored intent scoped to this turn. Forward only for direct user input. */
+  memoryRequest?: 'remember' | 'workspace-feedback';
+  /** Recall normally, but keep this turn out of durable memory. */
+  skipMemoryWriteback?: true;
+  workspaceFeedbackExcerpt?: string;
+  /** Use the caller's unique turn ID for all events from this send. */
+  turnId?: string;
+  /** Allow one blocking clarification in this workspace turn. Off unless the client can answer. */
+  allowUserInput?: boolean;
+  /** Require per-call approval in this turn, even for tools previously allowed for the session. */
+  requireApproval?: boolean;
+  /** Restrict this turn to the granted built-in workspace reading tools. */
+  readOnly?: boolean;
   signal?: AbortSignal;
   images?: ChatImageAttachment[];
+  references?: TextReference[];
 }
 
 export type ChatMemoryStatus =
@@ -217,8 +247,11 @@ interface BaseChatEvent {
 export interface ChatUserMessageEvent extends BaseChatEvent {
   type: 'user_message';
   text: string;
+  memoryRequest?: NonNullable<ChatSendOptions['memoryRequest']>;
+  requireApproval?: true;
   /** 增量字段：图片附件元数据（像素在 pi 转录里） */
   attachments?: ChatAttachmentMeta[];
+  references?: ReferenceMeta[];
 }
 
 export interface ChatMessageStartEvent extends BaseChatEvent {
@@ -271,6 +304,14 @@ export interface ChatMemoryStatusEvent extends BaseChatEvent {
   estimatedTokens?: number;
   /** phase 'recall' 且有命中时携带（增量字段） */
   recalled?: ChatRecalledMemory[];
+  writeback?: {
+    request?: NonNullable<ChatSendOptions['memoryRequest']>;
+    satisfied?: boolean;
+    outcome?: 'committed' | 'no_admissible_candidate' | 'failed';
+    accepted?: number;
+    rejected?: number;
+    warnings?: string[];
+  };
   error?: string;
 }
 
@@ -286,6 +327,15 @@ export interface ChatMessageCompleteEvent extends BaseChatEvent {
 }
 
 /** 工具开始执行（第二圈增量；仅在 workDir 启用工具时出现） */
+/** Coarse samples of generated argument text, before a tool is called or approved. */
+export interface ChatToolInputProgressEvent extends BaseChatEvent {
+  type: 'tool_input_progress';
+  callId: string;
+  tool: string;
+  /** Received argument characters in UTF-16 code units, including JSON syntax. */
+  characters: number;
+}
+
 export interface ChatToolCallEvent extends BaseChatEvent {
   type: 'tool_call';
   callId: string;
@@ -331,6 +381,13 @@ export interface ChatToolApprovalResolvedEvent extends BaseChatEvent {
  * 消费者必须容忍未知事件类型（跳过而非报错），否则圈层推进即破坏性变更。
  */
 export type ChatEvent =
+  | (BaseChatEvent & {
+      type: 'user_input_requested';
+      callId: string;
+      question: string;
+      options: string[];
+    })
+  | (BaseChatEvent & { type: 'user_input_resolved'; callId: string; answer: string | null })
   | ChatUserMessageEvent
   | ChatMessageStartEvent
   | ChatMessageDeltaEvent
@@ -338,6 +395,7 @@ export type ChatEvent =
   | ChatRetryEvent
   | ChatCompactionEvent
   | ChatMemoryStatusEvent
+  | ChatToolInputProgressEvent
   | ChatToolCallEvent
   | ChatToolUpdateEvent
   | ChatToolResultEvent

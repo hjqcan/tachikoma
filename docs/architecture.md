@@ -59,6 +59,9 @@ The frozen stream union (turns 1 and 2):
   sides of the conversation)
 - `message_start`, `message_delta`, `reasoning_delta`
 - `retry`, `compaction`, `memory_status`
+- `tool_input_progress` samples a long streamed argument by character count before execution. The
+  sample carries the tool name and call ID. The first sample starts at 256 UTF-16 code units and
+  later samples require twice the last reported count.
 - `tool_call`, `tool_update`, `tool_result`
 - `tool_approval_request`, `tool_approval_resolved`
 - `message_complete`
@@ -73,7 +76,12 @@ semantics never change. Consumers must tolerate unknown event types. On the wire
 compatibility with core at compile time, and guards its own shape with a JSON Schema snapshot.
 
 GoodMemory failure is non-fatal to model chat but never silent: recall degradation and write failure
-surface as `memory_status` events and CLI status lines. A successful recall additionally carries
+surface as `memory_status` events and CLI status lines. With the `memory-writeback` capability,
+a client can set `session.send.memoryRequest` to `remember` or `workspace-feedback` for
+an explicit user request. The latter preserves the full instruction in the workspace.
+The writeback event reports GoodMemory's outcome, counts and warnings when available.
+For an explicit request, `writeback.satisfied` confirms whether the requested record was saved.
+An absent confirmation leaves the result unknown. A successful recall additionally carries
 `recalled` — the per-hit detail (`id`/`type`/`preview`/`score`) — so consumers can show what the
 machine remembered this turn. The engine also exposes a memory-management face
 (`memoryList`/`memorySearch`/`memoryForget`/`memoryClear`, RPC `memory.*`, capability
@@ -117,6 +125,26 @@ assertion enforces the empty set. Tool enablement is a per-invocation grant, nev
 pi remains the sole model-to-tool loop. Tachikoma adds policy through pi extension hooks and never
 reimplements executors.
 
+### In-turn user input
+
+Clients advertising a reply UI may opt in per workspace turn with
+`session.send({sessionId, text, allowUserInput: true})` when `engine.hello` includes the
+`user-input` capability. pi activates `request_user_input` for that turn. The tool accepts one
+question with two or three options and waits without an approval timeout. Each turn admits at most
+one question.
+
+On flat Chat Completions transports, the function definition can remain in the provider catalog
+after the first live grant. Host-generated messages mark subsequent changes in availability at their
+original positions. The executable tool set follows each send's grant. A call in a closed turn
+returns a tool error before a question can reach the client.
+
+The WAL records `user_input_requested` with the turn ID, call ID, question and options. Clients send
+the chosen text or a free-form answer via
+`session.respondToUserInput({sessionId, turnId, callId, answer})`. Only the pending call can match.
+A matched reply produces `user_input_resolved` and becomes the tool result in the original turn.
+Aborting releases the waiter with a null answer. On replay a terminal frame also closes outstanding
+questions, including synthetic completions after a sidecar crash.
+
 ## Local sidecar
 
 `tachikoma-engined` (in `@hjqcan/tachikoma-server`) hosts one engine for remote consumers on
@@ -127,12 +155,40 @@ each turn's event stream: it assigns the monotonic `seq`, appends to the WAL fir
 After a crash, an unterminated turn is completed with a synthetic `failed` frame written into the
 WAL so replay cursors stay consistent.
 
+With `session-titles`, a client can pass its creation-time draft name to
+`session.prepareTitle` after the first `user_message`. The engine saves a short preview from the
+accepted opening message. Passing the returned revision to `session.generateTitle` refines that
+preview using the session model. A client rebinding to the session can recover a pending revision
+via `prepareTitle` without a draft name. Renaming or closing the session cancels the automatic
+write. Without a revision, `generateTitle` returns an editable suggestion based on the opening and
+recent conversation. Both paths use a bounded, tool-free request independent of the writing turn.
+
+Clients with the `session-recovery` capability can call `session.recoveryState` for an open session.
+When idle, `idleAtSeq` is the last frame available for replay, or zero for empty history. During a
+send or manual compaction, `idleAtSeq` stays `null` until the operation finishes. A client restoring
+a session can wait for replay to reach the reported position before accepting new work.
+
+With `send-receipts`, a client can reserve a fresh UUID as the `turnId` of a `session.send` request.
+The engine uses that ID throughout the turn. After a lost response, the client can pass the same ID
+to `session.recoveryState`. The response includes `acceptedTurnId` once the session's WAL contains a
+durable start for that turn. A null receipt leaves acceptance unconfirmed. Reusing a recorded ID
+returns its existing acknowledgement. Two intentional sends use distinct IDs even when their text is
+identical.
+
+With `send-resolution`, a client recovering an uncertain send can call `session.resolveSend` with
+the original session and turn UUID on the same live engine. A durably started turn returns
+`accepted`. An idle engine can close an undelivered ID and return `discarded`. Delayed sends with
+that ID are rejected, including after restart. Only a discarded ID creates a marker beside the
+session WAL. The marker survives replay rebuilds and is removed when the session is deleted. An
+active operation or a dispatch whose first frame failed to persist can return `pending`. The client
+waits for a conclusive result and replays to its non-null `idleAtSeq` before continuing.
+
 The WAL lives at `<dataDir>/events/<sessionId>.jsonl` (never inside pi's `sessions/` directory) and
 is a derived replay cache: the pi transcript is the source of truth. A ledger that is missing or has
 no `user_message` frames is rebuilt from the transcript on first access, turn by turn in the live
 stream's shape: `user_message`, `message_start`, text deltas, `tool_call`/`tool_result` frames with
 their original call ids, and exactly one `message_complete`. Only streaming increments that the
-transcript does not store (thinking deltas, `tool_update`) are not reconstructed.
+transcript does not store (thinking deltas, `tool_input_progress`, `tool_update`) are not reconstructed.
 
 ## Desktop shell (walking skeleton)
 
@@ -160,3 +216,9 @@ belong to later desktop iterations.
 Images, branch editing, queue/steer UX, MCP and network tools, desktop packaging/signing, and
 coordination (turn 3) belong to later work. Pre-`0.2.0` APIs, commands, and flat JSON chat sessions
 are not read or migrated. Old data outside the repository is left untouched.
+
+支持 `turn-approval` 的客户端可在 `session.send` 传 `requireApproval: true`。本回合逐次询问写工具，即使工具先前已获会话级放行。该选项随用户消息重放，后续回合继续使用原有授权。
+
+`text-references` 允许客户端在 `session.send.references` 附上具名的文本版本。每份包含 `path`、`label`、`version`、`revision` 和原文 `text`。引擎直接将这些字节作为本回合的引用材料送入模型，路径仅用于标明出处。用户消息保留作者原话及引用元数据，完整引用保存在会话转录中。本次附件在后续回合与压缩摘要中排除。工作区文件的实际读取另有各自的 `tool_call` 和 `tool_result`。
+
+具备 `turn-read-only` 能力的引擎接受 `session.send.readOnly: true`。这个回合只开放会话已获授的内置工作区读取工具。停止、失败和正常结束都会恢复先前的工具集。写作客户端可以据此在当前会话生成供作者挑选的文本。

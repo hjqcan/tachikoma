@@ -35,6 +35,48 @@ exports[`schema 快照守卫（变更必须显式过审） 全部 schema 的 JSO
             },
             "type": "array",
           },
+          "memoryRequest": {
+            "enum": [
+              "remember",
+              "workspace-feedback",
+            ],
+            "type": "string",
+          },
+          "references": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "label": {
+                  "minLength": 1,
+                  "type": "string",
+                },
+                "path": {
+                  "minLength": 1,
+                  "type": "string",
+                },
+                "revision": {
+                  "minLength": 1,
+                  "type": "string",
+                },
+                "version": {
+                  "minLength": 1,
+                  "type": "string",
+                },
+              },
+              "required": [
+                "path",
+                "label",
+                "version",
+                "revision",
+              ],
+              "type": "object",
+            },
+            "type": "array",
+          },
+          "requireApproval": {
+            "const": true,
+            "type": "boolean",
+          },
           "sessionId": {
             "type": "string",
           },
@@ -58,6 +100,92 @@ exports[`schema 快照守卫（变更必须显式过审） 全部 schema 的 JSO
           "timestamp",
           "type",
           "text",
+        ],
+        "type": "object",
+      },
+      {
+        "additionalProperties": false,
+        "properties": {
+          "callId": {
+            "type": "string",
+          },
+          "options": {
+            "items": {
+              "minLength": 1,
+              "type": "string",
+            },
+            "maxItems": 3,
+            "minItems": 2,
+            "type": "array",
+          },
+          "question": {
+            "minLength": 1,
+            "type": "string",
+          },
+          "sessionId": {
+            "type": "string",
+          },
+          "timestamp": {
+            "type": "number",
+          },
+          "turnId": {
+            "type": "string",
+          },
+          "type": {
+            "const": "user_input_requested",
+            "type": "string",
+          },
+        },
+        "required": [
+          "sessionId",
+          "turnId",
+          "timestamp",
+          "type",
+          "callId",
+          "question",
+          "options",
+        ],
+        "type": "object",
+      },
+      {
+        "additionalProperties": false,
+        "properties": {
+          "answer": {
+            "anyOf": [
+              {
+                "maxLength": 8000,
+                "minLength": 1,
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "callId": {
+            "type": "string",
+          },
+          "sessionId": {
+            "type": "string",
+          },
+          "timestamp": {
+            "type": "number",
+          },
+          "turnId": {
+            "type": "string",
+          },
+          "type": {
+            "const": "user_input_resolved",
+            "type": "string",
+          },
+        },
+        "required": [
+          "sessionId",
+          "turnId",
+          "timestamp",
+          "type",
+          "callId",
+          "answer",
         ],
         "type": "object",
       },
@@ -318,6 +446,46 @@ exports[`schema 快照守卫（变更必须显式过审） 全部 schema 的 JSO
             "const": "memory_status",
             "type": "string",
           },
+          "writeback": {
+            "additionalProperties": false,
+            "properties": {
+              "accepted": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer",
+              },
+              "outcome": {
+                "enum": [
+                  "committed",
+                  "no_admissible_candidate",
+                  "failed",
+                ],
+                "type": "string",
+              },
+              "rejected": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer",
+              },
+              "request": {
+                "enum": [
+                  "remember",
+                  "workspace-feedback",
+                ],
+                "type": "string",
+              },
+              "satisfied": {
+                "type": "boolean",
+              },
+              "warnings": {
+                "items": {
+                  "type": "string",
+                },
+                "type": "array",
+              },
+            },
+            "type": "object",
+          },
         },
         "required": [
           "sessionId",
@@ -326,6 +494,45 @@ exports[`schema 快照守卫（变更必须显式过审） 全部 schema 的 JSO
           "type",
           "phase",
           "status",
+        ],
+        "type": "object",
+      },
+      {
+        "additionalProperties": false,
+        "properties": {
+          "callId": {
+            "type": "string",
+          },
+          "characters": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer",
+          },
+          "sessionId": {
+            "type": "string",
+          },
+          "timestamp": {
+            "type": "number",
+          },
+          "tool": {
+            "type": "string",
+          },
+          "turnId": {
+            "type": "string",
+          },
+          "type": {
+            "const": "tool_input_progress",
+            "type": "string",
+          },
+        },
+        "required": [
+          "sessionId",
+          "turnId",
+          "timestamp",
+          "type",
+          "callId",
+          "tool",
+          "characters",
         ],
         "type": "object",
       },
@@ -612,6 +819,9 @@ exports[`schema 快照守卫（变更必须显式过审） 全部 schema 的 JSO
                   "total": {
                     "type": "number",
                   },
+                  "totalFromProvider": {
+                    "type": "boolean",
+                  },
                 },
                 "required": [
                   "input",
@@ -716,6 +926,9 @@ exports[`schema 快照守卫（变更必须显式过审） 全部 schema 的 JSO
               },
               "total": {
                 "type": "number",
+              },
+              "totalFromProvider": {
+                "type": "boolean",
               },
             },
             "required": [
@@ -1133,6 +1346,9 @@ exports[`schema 快照守卫（变更必须显式过审） 全部 schema 的 JSO
             "score": {
               "type": "number",
             },
+            "sourceExcerpt": {
+              "type": "string",
+            },
             "tags": {
               "items": {
                 "type": "string",
@@ -1152,6 +1368,9 @@ exports[`schema 快照守卫（变更必须显式过审） 全部 schema 的 JSO
               ],
               "type": "string",
             },
+            "updatedAt": {
+              "type": "string",
+            },
           },
           "required": [
             "id",
@@ -1165,6 +1384,52 @@ exports[`schema 快照守卫（变更必须显式过审） 全部 schema 的 JSO
     },
     "required": [
       "records",
+    ],
+    "type": "object",
+    "~standard": {
+      "jsonSchema": {
+        "input": [Function],
+        "output": [Function],
+      },
+      "validate": [Function],
+      "vendor": "zod",
+      "version": 1,
+    },
+  },
+  "memory.saveWorkspaceFeedback.params": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "text": {
+        "minLength": 1,
+        "type": "string",
+      },
+    },
+    "required": [
+      "text",
+    ],
+    "type": "object",
+    "~standard": {
+      "jsonSchema": {
+        "input": [Function],
+        "output": [Function],
+      },
+      "validate": [Function],
+      "vendor": "zod",
+      "version": 1,
+    },
+  },
+  "memory.saveWorkspaceFeedback.result": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "memoryId": {
+        "minLength": 1,
+        "type": "string",
+      },
+    },
+    "required": [
+      "memoryId",
     ],
     "type": "object",
     "~standard": {
@@ -1231,6 +1496,9 @@ exports[`schema 快照守卫（变更必须显式过审） 全部 schema 的 JSO
             "score": {
               "type": "number",
             },
+            "sourceExcerpt": {
+              "type": "string",
+            },
             "tags": {
               "items": {
                 "type": "string",
@@ -1250,6 +1518,9 @@ exports[`schema 快照守卫（变更必须显式过审） 全部 schema 的 JSO
               ],
               "type": "string",
             },
+            "updatedAt": {
+              "type": "string",
+            },
           },
           "required": [
             "id",
@@ -1263,6 +1534,66 @@ exports[`schema 快照守卫（变更必须显式过审） 全部 schema 的 JSO
     },
     "required": [
       "records",
+    ],
+    "type": "object",
+    "~standard": {
+      "jsonSchema": {
+        "input": [Function],
+        "output": [Function],
+      },
+      "validate": [Function],
+      "vendor": "zod",
+      "version": 1,
+    },
+  },
+  "memory.setActive.params": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "active": {
+        "type": "boolean",
+      },
+      "expectedUpdatedAt": {
+        "type": "string",
+      },
+      "memoryId": {
+        "type": "string",
+      },
+      "memoryType": {
+        "enum": [
+          "fact",
+          "preference",
+          "feedback",
+        ],
+        "type": "string",
+      },
+    },
+    "required": [
+      "memoryId",
+      "memoryType",
+      "active",
+    ],
+    "type": "object",
+    "~standard": {
+      "jsonSchema": {
+        "input": [Function],
+        "output": [Function],
+      },
+      "validate": [Function],
+      "vendor": "zod",
+      "version": 1,
+    },
+  },
+  "memory.setActive.result": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "applied": {
+        "type": "boolean",
+      },
+    },
+    "required": [
+      "applied",
     ],
     "type": "object",
     "~standard": {
@@ -1457,6 +1788,9 @@ exports[`schema 快照守卫（变更必须显式过审） 全部 schema 的 JSO
               },
               "total": {
                 "type": "number",
+              },
+              "totalFromProvider": {
+                "type": "boolean",
               },
             },
             "required": [
@@ -1741,6 +2075,180 @@ exports[`schema 快照守卫（变更必须显式过审） 全部 schema 的 JSO
     },
     "required": [
       "deleted",
+    ],
+    "type": "object",
+    "~standard": {
+      "jsonSchema": {
+        "input": [Function],
+        "output": [Function],
+      },
+      "validate": [Function],
+      "vendor": "zod",
+      "version": 1,
+    },
+  },
+  "session.generateTitle.params": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "locale": {
+        "enum": [
+          "zh-CN",
+          "en",
+        ],
+        "type": "string",
+      },
+      "revision": {
+        "type": "string",
+      },
+      "sessionId": {
+        "type": "string",
+      },
+    },
+    "required": [
+      "sessionId",
+      "locale",
+    ],
+    "type": "object",
+    "~standard": {
+      "jsonSchema": {
+        "input": [Function],
+        "output": [Function],
+      },
+      "validate": [Function],
+      "vendor": "zod",
+      "version": 1,
+    },
+  },
+  "session.generateTitle.result": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "title": {
+        "type": [
+          "string",
+          "null",
+        ],
+      },
+    },
+    "required": [
+      "title",
+    ],
+    "type": "object",
+    "~standard": {
+      "jsonSchema": {
+        "input": [Function],
+        "output": [Function],
+      },
+      "validate": [Function],
+      "vendor": "zod",
+      "version": 1,
+    },
+  },
+  "session.getContext.params": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "sessionId": {
+        "type": "string",
+      },
+    },
+    "required": [
+      "sessionId",
+    ],
+    "type": "object",
+    "~standard": {
+      "jsonSchema": {
+        "input": [Function],
+        "output": [Function],
+      },
+      "validate": [Function],
+      "vendor": "zod",
+      "version": 1,
+    },
+  },
+  "session.getContext.result": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "autoCompact": {
+        "type": "boolean",
+      },
+      "budget": {
+        "anyOf": [
+          {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer",
+          },
+          {
+            "type": "null",
+          },
+        ],
+      },
+      "defaultWindow": {
+        "maximum": 9007199254740991,
+        "minimum": 0,
+        "type": "integer",
+      },
+      "estimated": {
+        "type": "boolean",
+      },
+      "hasHistory": {
+        "type": "boolean",
+      },
+      "maxWindow": {
+        "maximum": 9007199254740991,
+        "minimum": 0,
+        "type": "integer",
+      },
+      "model": {
+        "additionalProperties": false,
+        "properties": {
+          "model": {
+            "type": "string",
+          },
+          "provider": {
+            "type": "string",
+          },
+        },
+        "required": [
+          "provider",
+          "model",
+        ],
+        "type": "object",
+      },
+      "pending": {
+        "type": "boolean",
+      },
+      "thresholdTokens": {
+        "maximum": 9007199254740991,
+        "minimum": 0,
+        "type": "integer",
+      },
+      "usedTokens": {
+        "maximum": 9007199254740991,
+        "minimum": 0,
+        "type": "integer",
+      },
+      "windowTokens": {
+        "maximum": 9007199254740991,
+        "minimum": 0,
+        "type": "integer",
+      },
+    },
+    "required": [
+      "model",
+      "usedTokens",
+      "estimated",
+      "hasHistory",
+      "windowTokens",
+      "defaultWindow",
+      "maxWindow",
+      "budget",
+      "autoCompact",
+      "thresholdTokens",
+      "pending",
     ],
     "type": "object",
     "~standard": {
@@ -2078,6 +2586,130 @@ exports[`schema 快照守卫（变更必须显式过审） 全部 schema 的 JSO
       "version": 1,
     },
   },
+  "session.prepareTitle.params": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "draftTitle": {
+        "minLength": 1,
+        "type": "string",
+      },
+      "sessionId": {
+        "type": "string",
+      },
+    },
+    "required": [
+      "sessionId",
+    ],
+    "type": "object",
+    "~standard": {
+      "jsonSchema": {
+        "input": [Function],
+        "output": [Function],
+      },
+      "validate": [Function],
+      "vendor": "zod",
+      "version": 1,
+    },
+  },
+  "session.prepareTitle.result": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "revision": {
+        "type": "string",
+      },
+      "title": {
+        "type": [
+          "string",
+          "null",
+        ],
+      },
+    },
+    "required": [
+      "title",
+    ],
+    "type": "object",
+    "~standard": {
+      "jsonSchema": {
+        "input": [Function],
+        "output": [Function],
+      },
+      "validate": [Function],
+      "vendor": "zod",
+      "version": 1,
+    },
+  },
+  "session.recoveryState.params": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "sessionId": {
+        "type": "string",
+      },
+      "turnId": {
+        "format": "uuid",
+        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+        "type": "string",
+      },
+    },
+    "required": [
+      "sessionId",
+    ],
+    "type": "object",
+    "~standard": {
+      "jsonSchema": {
+        "input": [Function],
+        "output": [Function],
+      },
+      "validate": [Function],
+      "vendor": "zod",
+      "version": 1,
+    },
+  },
+  "session.recoveryState.result": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "acceptedTurnId": {
+        "anyOf": [
+          {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string",
+          },
+          {
+            "type": "null",
+          },
+        ],
+      },
+      "idleAtSeq": {
+        "anyOf": [
+          {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer",
+          },
+          {
+            "type": "null",
+          },
+        ],
+      },
+    },
+    "required": [
+      "idleAtSeq",
+    ],
+    "type": "object",
+    "~standard": {
+      "jsonSchema": {
+        "input": [Function],
+        "output": [Function],
+      },
+      "validate": [Function],
+      "vendor": "zod",
+      "version": 1,
+    },
+  },
   "session.rename.params": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "additionalProperties": false,
@@ -2115,6 +2747,80 @@ exports[`schema 快照守卫（变更必须显式过审） 全部 schema 的 JSO
     },
     "required": [
       "title",
+    ],
+    "type": "object",
+    "~standard": {
+      "jsonSchema": {
+        "input": [Function],
+        "output": [Function],
+      },
+      "validate": [Function],
+      "vendor": "zod",
+      "version": 1,
+    },
+  },
+  "session.resolveSend.params": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "sessionId": {
+        "type": "string",
+      },
+      "turnId": {
+        "format": "uuid",
+        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+        "type": "string",
+      },
+    },
+    "required": [
+      "sessionId",
+      "turnId",
+    ],
+    "type": "object",
+    "~standard": {
+      "jsonSchema": {
+        "input": [Function],
+        "output": [Function],
+      },
+      "validate": [Function],
+      "vendor": "zod",
+      "version": 1,
+    },
+  },
+  "session.resolveSend.result": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "idleAtSeq": {
+        "anyOf": [
+          {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer",
+          },
+          {
+            "type": "null",
+          },
+        ],
+      },
+      "status": {
+        "enum": [
+          "accepted",
+          "discarded",
+          "pending",
+        ],
+        "type": "string",
+      },
+      "turnId": {
+        "format": "uuid",
+        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+        "type": "string",
+      },
+    },
+    "required": [
+      "turnId",
+      "status",
+      "idleAtSeq",
     ],
     "type": "object",
     "~standard": {
@@ -2186,10 +2892,71 @@ exports[`schema 快照守卫（变更必须显式过审） 全部 schema 的 JSO
       "version": 1,
     },
   },
+  "session.respondToUserInput.params": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "answer": {
+        "maxLength": 8000,
+        "minLength": 1,
+        "type": "string",
+      },
+      "callId": {
+        "type": "string",
+      },
+      "sessionId": {
+        "type": "string",
+      },
+      "turnId": {
+        "type": "string",
+      },
+    },
+    "required": [
+      "sessionId",
+      "turnId",
+      "callId",
+      "answer",
+    ],
+    "type": "object",
+    "~standard": {
+      "jsonSchema": {
+        "input": [Function],
+        "output": [Function],
+      },
+      "validate": [Function],
+      "vendor": "zod",
+      "version": 1,
+    },
+  },
+  "session.respondToUserInput.result": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "matched": {
+        "type": "boolean",
+      },
+    },
+    "required": [
+      "matched",
+    ],
+    "type": "object",
+    "~standard": {
+      "jsonSchema": {
+        "input": [Function],
+        "output": [Function],
+      },
+      "validate": [Function],
+      "vendor": "zod",
+      "version": 1,
+    },
+  },
   "session.send.params": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "additionalProperties": false,
     "properties": {
+      "allowUserInput": {
+        "type": "boolean",
+      },
       "images": {
         "items": {
           "additionalProperties": false,
@@ -2213,10 +2980,71 @@ exports[`schema 快照守卫（变更必须显式过审） 全部 schema 的 JSO
         },
         "type": "array",
       },
+      "memoryRequest": {
+        "enum": [
+          "remember",
+          "workspace-feedback",
+        ],
+        "type": "string",
+      },
+      "readOnly": {
+        "type": "boolean",
+      },
+      "references": {
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "label": {
+              "minLength": 1,
+              "type": "string",
+            },
+            "path": {
+              "minLength": 1,
+              "type": "string",
+            },
+            "revision": {
+              "minLength": 1,
+              "type": "string",
+            },
+            "text": {
+              "type": "string",
+            },
+            "version": {
+              "minLength": 1,
+              "type": "string",
+            },
+          },
+          "required": [
+            "path",
+            "label",
+            "version",
+            "revision",
+            "text",
+          ],
+          "type": "object",
+        },
+        "type": "array",
+      },
+      "requireApproval": {
+        "type": "boolean",
+      },
       "sessionId": {
         "type": "string",
       },
+      "skipMemoryWriteback": {
+        "const": true,
+        "type": "boolean",
+      },
       "text": {
+        "minLength": 1,
+        "type": "string",
+      },
+      "turnId": {
+        "format": "uuid",
+        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+        "type": "string",
+      },
+      "workspaceFeedbackExcerpt": {
         "minLength": 1,
         "type": "string",
       },
@@ -2246,6 +3074,152 @@ exports[`schema 快照守卫（变更必须显式过审） 全部 schema 的 JSO
     },
     "required": [
       "turnId",
+    ],
+    "type": "object",
+    "~standard": {
+      "jsonSchema": {
+        "input": [Function],
+        "output": [Function],
+      },
+      "validate": [Function],
+      "vendor": "zod",
+      "version": 1,
+    },
+  },
+  "session.setContextWindow.params": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "model": {
+        "additionalProperties": false,
+        "properties": {
+          "model": {
+            "type": "string",
+          },
+          "provider": {
+            "type": "string",
+          },
+        },
+        "required": [
+          "provider",
+          "model",
+        ],
+        "type": "object",
+      },
+      "sessionId": {
+        "type": "string",
+      },
+      "tokens": {
+        "anyOf": [
+          {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer",
+          },
+          {
+            "type": "null",
+          },
+        ],
+      },
+    },
+    "required": [
+      "sessionId",
+      "model",
+      "tokens",
+    ],
+    "type": "object",
+    "~standard": {
+      "jsonSchema": {
+        "input": [Function],
+        "output": [Function],
+      },
+      "validate": [Function],
+      "vendor": "zod",
+      "version": 1,
+    },
+  },
+  "session.setContextWindow.result": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "autoCompact": {
+        "type": "boolean",
+      },
+      "budget": {
+        "anyOf": [
+          {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer",
+          },
+          {
+            "type": "null",
+          },
+        ],
+      },
+      "defaultWindow": {
+        "maximum": 9007199254740991,
+        "minimum": 0,
+        "type": "integer",
+      },
+      "estimated": {
+        "type": "boolean",
+      },
+      "hasHistory": {
+        "type": "boolean",
+      },
+      "maxWindow": {
+        "maximum": 9007199254740991,
+        "minimum": 0,
+        "type": "integer",
+      },
+      "model": {
+        "additionalProperties": false,
+        "properties": {
+          "model": {
+            "type": "string",
+          },
+          "provider": {
+            "type": "string",
+          },
+        },
+        "required": [
+          "provider",
+          "model",
+        ],
+        "type": "object",
+      },
+      "pending": {
+        "type": "boolean",
+      },
+      "thresholdTokens": {
+        "maximum": 9007199254740991,
+        "minimum": 0,
+        "type": "integer",
+      },
+      "usedTokens": {
+        "maximum": 9007199254740991,
+        "minimum": 0,
+        "type": "integer",
+      },
+      "windowTokens": {
+        "maximum": 9007199254740991,
+        "minimum": 0,
+        "type": "integer",
+      },
+    },
+    "required": [
+      "model",
+      "usedTokens",
+      "estimated",
+      "hasHistory",
+      "windowTokens",
+      "defaultWindow",
+      "maxWindow",
+      "budget",
+      "autoCompact",
+      "thresholdTokens",
+      "pending",
     ],
     "type": "object",
     "~standard": {
@@ -2434,6 +3408,48 @@ exports[`schema 快照守卫（变更必须显式过审） 全部 schema 的 JSO
                 },
                 "type": "array",
               },
+              "memoryRequest": {
+                "enum": [
+                  "remember",
+                  "workspace-feedback",
+                ],
+                "type": "string",
+              },
+              "references": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "label": {
+                      "minLength": 1,
+                      "type": "string",
+                    },
+                    "path": {
+                      "minLength": 1,
+                      "type": "string",
+                    },
+                    "revision": {
+                      "minLength": 1,
+                      "type": "string",
+                    },
+                    "version": {
+                      "minLength": 1,
+                      "type": "string",
+                    },
+                  },
+                  "required": [
+                    "path",
+                    "label",
+                    "version",
+                    "revision",
+                  ],
+                  "type": "object",
+                },
+                "type": "array",
+              },
+              "requireApproval": {
+                "const": true,
+                "type": "boolean",
+              },
               "sessionId": {
                 "type": "string",
               },
@@ -2457,6 +3473,92 @@ exports[`schema 快照守卫（变更必须显式过审） 全部 schema 的 JSO
               "timestamp",
               "type",
               "text",
+            ],
+            "type": "object",
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "callId": {
+                "type": "string",
+              },
+              "options": {
+                "items": {
+                  "minLength": 1,
+                  "type": "string",
+                },
+                "maxItems": 3,
+                "minItems": 2,
+                "type": "array",
+              },
+              "question": {
+                "minLength": 1,
+                "type": "string",
+              },
+              "sessionId": {
+                "type": "string",
+              },
+              "timestamp": {
+                "type": "number",
+              },
+              "turnId": {
+                "type": "string",
+              },
+              "type": {
+                "const": "user_input_requested",
+                "type": "string",
+              },
+            },
+            "required": [
+              "sessionId",
+              "turnId",
+              "timestamp",
+              "type",
+              "callId",
+              "question",
+              "options",
+            ],
+            "type": "object",
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "answer": {
+                "anyOf": [
+                  {
+                    "maxLength": 8000,
+                    "minLength": 1,
+                    "type": "string",
+                  },
+                  {
+                    "type": "null",
+                  },
+                ],
+              },
+              "callId": {
+                "type": "string",
+              },
+              "sessionId": {
+                "type": "string",
+              },
+              "timestamp": {
+                "type": "number",
+              },
+              "turnId": {
+                "type": "string",
+              },
+              "type": {
+                "const": "user_input_resolved",
+                "type": "string",
+              },
+            },
+            "required": [
+              "sessionId",
+              "turnId",
+              "timestamp",
+              "type",
+              "callId",
+              "answer",
             ],
             "type": "object",
           },
@@ -2717,6 +3819,46 @@ exports[`schema 快照守卫（变更必须显式过审） 全部 schema 的 JSO
                 "const": "memory_status",
                 "type": "string",
               },
+              "writeback": {
+                "additionalProperties": false,
+                "properties": {
+                  "accepted": {
+                    "maximum": 9007199254740991,
+                    "minimum": 0,
+                    "type": "integer",
+                  },
+                  "outcome": {
+                    "enum": [
+                      "committed",
+                      "no_admissible_candidate",
+                      "failed",
+                    ],
+                    "type": "string",
+                  },
+                  "rejected": {
+                    "maximum": 9007199254740991,
+                    "minimum": 0,
+                    "type": "integer",
+                  },
+                  "request": {
+                    "enum": [
+                      "remember",
+                      "workspace-feedback",
+                    ],
+                    "type": "string",
+                  },
+                  "satisfied": {
+                    "type": "boolean",
+                  },
+                  "warnings": {
+                    "items": {
+                      "type": "string",
+                    },
+                    "type": "array",
+                  },
+                },
+                "type": "object",
+              },
             },
             "required": [
               "sessionId",
@@ -2725,6 +3867,45 @@ exports[`schema 快照守卫（变更必须显式过审） 全部 schema 的 JSO
               "type",
               "phase",
               "status",
+            ],
+            "type": "object",
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "callId": {
+                "type": "string",
+              },
+              "characters": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer",
+              },
+              "sessionId": {
+                "type": "string",
+              },
+              "timestamp": {
+                "type": "number",
+              },
+              "tool": {
+                "type": "string",
+              },
+              "turnId": {
+                "type": "string",
+              },
+              "type": {
+                "const": "tool_input_progress",
+                "type": "string",
+              },
+            },
+            "required": [
+              "sessionId",
+              "turnId",
+              "timestamp",
+              "type",
+              "callId",
+              "tool",
+              "characters",
             ],
             "type": "object",
           },
@@ -3010,6 +4191,9 @@ exports[`schema 快照守卫（变更必须显式过审） 全部 schema 的 JSO
                       },
                       "total": {
                         "type": "number",
+                      },
+                      "totalFromProvider": {
+                        "type": "boolean",
                       },
                     },
                     "required": [

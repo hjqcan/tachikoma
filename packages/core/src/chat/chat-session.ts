@@ -1,20 +1,24 @@
+import { referenceMetadata, type PromptContext } from './text-references.ts';
 import type {
   AgentSession,
   AgentSessionEvent,
   ModelRuntime,
 } from '@earendil-works/pi-coding-agent';
 import type { AssistantMessage, Usage } from '@earendil-works/pi-ai';
-import type { GoodMemoryRuntimeKit } from 'goodmemory/runtime-kit';
+import type { GoodMemoryRuntimeKit, RuntimeKitMessage } from 'goodmemory/runtime-kit';
 import { randomUUID } from 'node:crypto';
 
+import { USER_INPUT_TOOL, type UserInput } from './user-input.ts';
+import { SessionContext } from './session-context.ts';
+import { SessionTitles } from './session-title.ts';
 import { EventQueue } from './event-queue.ts';
 import { projectRecalledMemories, recallHasHits } from './memory.ts';
 import { credentialSafeError, safeErrorMessage } from './safe-error.ts';
-import type { ToolApprovalBridge } from './workspace-guard.ts';
+import { WORKSPACE_TOOLS, type ToolApprovalBridge } from './workspace-guard.ts';
 import type {
   ChatCompactionResult,
+  ChatContextDefaults,
   ChatEvent,
-  ChatImageAttachment,
   ChatMemorySnapshot,
   ChatMemoryStatus,
   ChatMessageCompleteEvent,
@@ -29,10 +33,6 @@ import type {
 
 const TITLE_MAX_LENGTH = 60;
 
-interface PromptMemoryContext {
-  value: string;
-  abortRequested: boolean;
-}
 
 interface EnabledMemoryBinding {
   enabled: true;
@@ -58,9 +58,10 @@ export type ChatMemoryBinding = EnabledMemoryBinding | DisabledMemoryBinding;
 /** @internal */
 export interface ChatSessionDependencies {
   agentSession: AgentSession;
+  contextDefaults?: ChatContextDefaults;
   modelRuntime: ModelRuntime;
   memory: ChatMemoryBinding;
-  promptMemoryContext: PromptMemoryContext;
+  promptMemoryContext: PromptContext;
   /** 本会话允许的工具名集合；空集 = 零工具（第一圈默认） */
   allowedTools: readonly string[];
   /** 本会话的工作区授予（canonical 根 + 工具集）；缺省 = 零工具 */
@@ -70,6 +71,7 @@ export interface ChatSessionDependencies {
   /** 策略扩展的审批桥；ChatSession 在回合内挂 request，回合外审批一律拒绝 */
   approvalBridge: ToolApprovalBridge;
   approvalTimeoutMs: number;
+  userInput?: UserInput;
   onClose(sessionId: string): void;
 }
 
@@ -146,12 +148,16 @@ function toolOutputText(result: unknown): string {
 
 export class ChatSession {
   private readonly agentSession: AgentSession;
+  private readonly context: SessionContext;
+  private readonly titles: SessionTitles;
+  private manualCompaction = false;
   private readonly modelRuntime: ModelRuntime;
   private readonly memory: ChatMemoryBinding;
-  private readonly promptMemoryContext: PromptMemoryContext;
+  private readonly promptMemoryContext: PromptContext;
   private readonly workspaceGrant: { root: string; toolset: ChatToolset } | undefined;
   private readonly skillsInfo: readonly ChatSkillInfo[] | undefined;
   private readonly approvalBridge: ToolApprovalBridge;
+  private readonly userInput: UserInput | undefined;
   private readonly approvalTimeoutMs: number;
   private readonly pendingApprovals = new Map<
     string,
@@ -183,11 +189,14 @@ export class ChatSession {
       throw new Error(`Session has tools outside the allowed set: ${unexpected.join(', ')}`);
     }
     this.agentSession = dependencies.agentSession;
+    this.context = new SessionContext(this.agentSession, dependencies.contextDefaults);
     this.modelRuntime = dependencies.modelRuntime;
+    this.titles = new SessionTitles(this.agentSession, this.modelRuntime);
     this.memory = dependencies.memory;
     this.promptMemoryContext = dependencies.promptMemoryContext;
     this.workspaceGrant = dependencies.workspace;
     this.skillsInfo = dependencies.skills;
+    this.userInput = dependencies.userInput;
     this.approvalBridge = dependencies.approvalBridge;
     this.approvalTimeoutMs = dependencies.approvalTimeoutMs;
     this.onClose = dependencies.onClose;
@@ -244,7 +253,7 @@ export class ChatSession {
     }
 
     const observedAt = new Date().toISOString();
-    const turnId = randomUUID();
+    const turnId = options.turnId ?? randomUUID();
     const messageId = randomUUID();
     const events = new EventQueue<ChatEvent>();
     this.activeTurnId = turnId;
@@ -262,7 +271,10 @@ export class ChatSession {
       turnId,
       timestamp: Date.now(),
       text,
+      ...(options.requireApproval && { requireApproval: true as const }),
+      ...(options.memoryRequest && { memoryRequest: options.memoryRequest }),
       ...(attachments.length > 0 ? { attachments } : {}),
+      ...(options.references?.length ? { references: referenceMetadata(options.references) } : {}),
     });
     events.push({
       type: 'message_start',
@@ -282,7 +294,7 @@ export class ChatSession {
       onAbort();
     }
 
-    const run = this.runTurn(text, turnId, messageId, events, observedAt, options.images);
+    const run = this.runTurn(text, turnId, messageId, events, observedAt, options);
     this.activeRun = run;
     try {
       for await (const event of events) {
@@ -308,6 +320,7 @@ export class ChatSession {
     // 先发中止信号再解审批：钩子解锁时 pi 循环已见 abort，不会再跑下一步模型调用。
     // 不能先 await——abort 可能等待被审批挂起的工具收尾，互相等死。
     const aborting = this.agentSession.abort();
+    this.userInput?.end();
     this.resolveAllApprovals(false, 'aborted');
     await aborting;
     return true;
@@ -334,6 +347,10 @@ export class ChatSession {
     return true;
   }
 
+  respondToUserInput(turnId: string, callId: string, answer: string): boolean {
+    return this.activeTurnId === turnId && (this.userInput?.respond(callId, answer) ?? false);
+  }
+
   async setModel(modelRef: ChatModelRef): Promise<ChatModelRef> {
     this.assertOpen();
     const model = this.modelRuntime.getModel(modelRef.provider, modelRef.model);
@@ -342,6 +359,7 @@ export class ChatSession {
     }
     try {
       await this.agentSession.setModel(model);
+      this.context.apply();
       return this.model;
     } catch (error) {
       throw credentialSafeError(error);
@@ -362,16 +380,41 @@ export class ChatSession {
       throw new Error('Session title must not be empty.');
     }
     this.agentSession.setSessionName(normalized);
+    this.titles.cancelAutoTitle();
     return normalized;
+  }
+
+  prepareTitle(draftTitle: string | undefined, opening: string) {
+    this.assertOpen();
+    return this.titles.prepare(draftTitle, opening);
+  }
+
+  generateTitle(locale: 'zh-CN' | 'en', revision?: string) {
+    this.assertOpen();
+    return this.titles.generate(locale, revision);
   }
 
   get title(): string | undefined {
     return this.agentSession.sessionName;
   }
 
+  getContext() {
+    return this.context.snapshot();
+  }
+
+  setContextWindow(tokens: number | null, model: ChatModelRef) {
+    this.assertOpen();
+    return this.context.setBudget(
+      tokens,
+      model,
+      this.activeTurnId !== null || this.manualCompaction
+    );
+  }
+
   async compact(instructions?: string): Promise<ChatCompactionResult> {
     this.assertOpen();
     try {
+      this.manualCompaction = true;
       const result = await this.agentSession.compact(instructions);
       return {
         summary: result.summary,
@@ -384,6 +427,9 @@ export class ChatSession {
       };
     } catch (error) {
       throw credentialSafeError(error);
+    } finally {
+      this.manualCompaction = false;
+      this.context.apply();
     }
   }
 
@@ -391,6 +437,7 @@ export class ChatSession {
     if (this.closed) {
       return;
     }
+    this.titles.close();
     const activeRun = this.activeRun;
     if (this.activeTurnId) {
       await this.abort();
@@ -416,15 +463,29 @@ export class ChatSession {
     messageId: string,
     events: EventQueue<ChatEvent>,
     observedAt: string,
-    images?: ChatImageAttachment[]
+    options: ChatSendOptions
   ): Promise<void> {
+    const { images } = options;
+    const userInput = options.allowUserInput && !options.readOnly ? this.userInput : undefined;
+    const originalTools = this.agentSession.getActiveToolNames();
     let finalMessage: AssistantMessage | undefined;
     let terminalSent = false;
 
-    const emit = (event: ChatEvent): void => events.push(event);
-    this.approvalBridge.request = (request) => this.requestApproval(request, turnId, emit);
+    let writebackReported = false;
+    const emit = (event: ChatEvent): void => {
+      if (event.type === 'memory_status' && event.phase === 'writeback') writebackReported = true;
+      if (event.type === 'message_complete' && options.memoryRequest && !writebackReported) {
+        events.push({
+          type: 'memory_status', sessionId: this.id, turnId, timestamp: Date.now(),
+          phase: 'writeback', status: 'empty', writeback: { request: options.memoryRequest, satisfied: false },
+        });
+      }
+      events.push(event);
+    };
+    this.approvalBridge.request = (request) => this.requestApproval(request, turnId, emit, options.requireApproval === true);
+    const toolInputs = new Map<number, { characters: number; nextReport: number }>();
     const unsubscribe = this.agentSession.subscribe((event) => {
-      finalMessage = this.handlePiEvent(event, turnId, messageId, emit, finalMessage);
+      finalMessage = this.handlePiEvent(event, turnId, messageId, emit, finalMessage, toolInputs);
     });
 
     try {
@@ -438,6 +499,16 @@ export class ChatSession {
 
       await this.prepareMemory(text, turnId, observedAt, emit);
       this.throwIfTurnAborted();
+      if (options.readOnly) {
+        const readers = this.workspaceGrant
+          ? originalTools.filter((name) => WORKSPACE_TOOLS.includes(name))
+          : [];
+        this.agentSession.setActiveToolsByName(readers);
+      } else if (userInput) {
+        userInput.begin(this.id, turnId, emit);
+        this.agentSession.setActiveToolsByName([...originalTools, USER_INPUT_TOOL]);
+      }
+      if (options.references?.length) this.promptMemoryContext.references = { turnId, files: options.references };
       await this.agentSession.prompt(text, {
         expandPromptTemplates: false,
         source: 'extension',
@@ -464,13 +535,15 @@ export class ChatSession {
           ? 'interrupted'
           : rawStatus;
       const content = textContent(finalMessage);
-      if (status === 'success') {
+      if (status === 'success' && !options.skipMemoryWriteback) {
         await this.finishMemory(
           text,
           content,
           turnId,
           observedAt,
           new Date(finalMessage.timestamp).toISOString(),
+          options.memoryRequest,
+          options.workspaceFeedbackExcerpt,
           emit
         );
       }
@@ -514,12 +587,16 @@ export class ChatSession {
       emit(complete);
       terminalSent = true;
     } finally {
+      userInput?.end();
+      if (options.readOnly || userInput) this.agentSession.setActiveToolsByName(originalTools);
       unsubscribe();
       delete this.approvalBridge.request;
       this.resolveAllApprovals(false, 'aborted');
+      delete this.promptMemoryContext.references;
       this.promptMemoryContext.value = '';
       this.promptMemoryContext.abortRequested = false;
       this.activeTurnId = null;
+      this.context.apply();
       if (!terminalSent) {
         emit({
           type: 'message_complete',
@@ -544,15 +621,34 @@ export class ChatSession {
     turnId: string,
     messageId: string,
     emit: (event: ChatEvent) => void,
-    finalMessage: AssistantMessage | undefined
+    finalMessage: AssistantMessage | undefined,
+    toolInputs: Map<number, { characters: number; nextReport: number }>
   ): AssistantMessage | undefined {
     const base = { sessionId: this.id, turnId, timestamp: Date.now() };
+    if (event.type === 'message_start' && event.message.role === 'assistant') toolInputs.clear();
     if (event.type === 'message_update' && event.message.role === 'assistant') {
       const update = event.assistantMessageEvent;
       if (update.type === 'text_delta') {
         emit({ ...base, type: 'message_delta', messageId, text: update.delta });
       } else if (update.type === 'thinking_delta') {
         emit({ ...base, type: 'reasoning_delta', messageId, text: update.delta });
+      } else if (update.type === 'toolcall_delta' && update.delta) {
+        const index = update.contentIndex;
+        const count = toolInputs.get(index) ?? { characters: 0, nextReport: 256 };
+        count.characters += update.delta.length;
+        toolInputs.set(index, count);
+        const block = update.partial.content[index];
+        if (block?.type === 'toolCall' && block.name && block.id && count.characters >= count.nextReport) {
+          // Sample geometrically to keep the WAL small; only counts are public here.
+          emit({
+            ...base,
+            type: 'tool_input_progress',
+            callId: block.id,
+            tool: block.name,
+            characters: count.characters,
+          });
+          count.nextReport = count.characters * 2;
+        }
       }
     } else if (event.type === 'message_end' && event.message.role === 'assistant') {
       return event.message;
@@ -652,23 +748,45 @@ export class ChatSession {
     }
 
     try {
-      const result = await this.memory.kit.beforeModelCall({
+      const messages: RuntimeKitMessage[] = [{ role: 'user', content: text, id: `${turnId}:user`, observedAt }];
+      // A bare follow-up may need the preceding brief to rank this workspace's rules.
+      // Read the active branch so reopening, switching sessions and compaction keep their boundaries.
+      const kit: GoodMemoryRuntimeKit & { needsWorkspaceFeedbackTopic?(query: string): boolean } = this.memory.kit;
+      if (kit.needsWorkspaceFeedbackTopic?.(text)) {
+        const branch = this.agentSession.messages ?? [];
+        for (let i = branch.length - 1; i >= 0; i--) {
+          const message = branch[i];
+          if (message?.role !== 'user') continue;
+          const raw = typeof message.content === 'string' ? message.content :
+            message.content.filter((part) => part.type === 'text').map((part) => part.text).join('\n');
+          if (!raw.trim() || kit.needsWorkspaceFeedbackTopic(raw)) continue;
+          const content = raw.length <= 1200 ? raw : raw.slice(0, 599) + '\n' + raw.slice(-600);
+          const when = new Date(message.timestamp);
+          if (!Number.isFinite(when.getTime()) || when.getTime() > Date.parse(observedAt)) continue;
+          messages.unshift({ role: 'user', content, observedAt: when.toISOString() });
+          break;
+        }
+      }
+      const result = await kit.beforeModelCall({
         scope: this.memory.scope,
         query: text,
         retrievalProfile: 'general_chat',
-        messages: [{ role: 'user', content: text, id: `${turnId}:user`, observedAt }],
+        messages,
         referenceTime: observedAt,
         ...(this.memory.timezone ? { timezone: this.memory.timezone } : {}),
       });
       const recordRefs = result.context.recordRefs ?? [];
       // fragment/progressive 上下文可能只给 recordRefs，不回填 recall 桶；两者都是真实命中。
       // recall 缺失则保持旧 runtime-kit 的文本判定兼容。
+      const context: typeof result.context & { deliveredWorkspaceFeedbackIds?: string[] } = result.context;
+      const recalled = projectRecalledMemories(result.recall, recordRefs, context.deliveredWorkspaceFeedbackIds);
       const hasContext =
         (result.recall === undefined || recallHasHits(result.recall) || recordRefs.length > 0) &&
+        (!context.deliveredWorkspaceFeedbackIds || recalled.length > 0) &&
         result.context.content.trim().length > 0;
       this.promptMemoryContext.value = hasContext ? result.context.content : '';
+      this.promptMemoryContext.hasConfirmedWorkspaceFeedback = hasContext && Boolean(context.deliveredWorkspaceFeedbackIds?.length);
       const status: ChatMemoryStatus = hasContext ? 'recalled' : 'empty';
-      const recalled = hasContext ? projectRecalledMemories(result.recall, recordRefs) : [];
       this.setMemoryState(status);
       emit({
         ...base,
@@ -677,7 +795,7 @@ export class ChatSession {
         status,
         hasContext,
         estimatedTokens: result.context.estimatedTokens,
-        ...(recalled.length > 0 ? { recalled } : {}),
+        ...(hasContext && recalled.length > 0 ? { recalled } : {}),
       });
     } catch (error) {
       const message = safeErrorMessage(error);
@@ -699,32 +817,55 @@ export class ChatSession {
     turnId: string,
     observedAt: string,
     assistantObservedAt: string,
+    request: ChatSendOptions['memoryRequest'],
+    workspaceFeedbackExcerpt: string | undefined,
     emit: (event: ChatEvent) => void
   ): Promise<void> {
+    const base = { sessionId: this.id, turnId, type: 'memory_status', phase: 'writeback' } as const;
     if (!this.memory.enabled || !this.memory.kit || !this.memoryStarted) {
+      if (request) emit({
+        ...base, timestamp: Date.now(),
+        status: this.memory.enabled ? 'degraded' : 'disabled', writeback: { request, satisfied: false },
+      });
       return;
     }
-    const base = { sessionId: this.id, turnId, timestamp: Date.now() };
     try {
-      await this.memory.kit.afterModelCall({
+      const result = await this.memory.kit.afterModelCall({
         scope: this.memory.scope,
         messages: [{ role: 'user', content: userText, id: `${turnId}:user`, observedAt }],
         assistantText,
         assistantObservedAt,
         referenceTime: observedAt,
         ...(this.memory.timezone ? { timezone: this.memory.timezone } : {}),
-        writeback: { mode: 'selective', annotation: 'durable_candidate', policy: 'allow' },
+        writeback: { mode: 'selective', annotation: 'durable_candidate', policy: 'allow',
+          ...(request && { userRequest: request }),
+          ...(workspaceFeedbackExcerpt && { workspaceFeedbackExcerpt }),
+        },
       });
-      this.setMemoryState('ready');
-      emit({ ...base, type: 'memory_status', phase: 'writeback', status: 'ready' });
+      const written = result.rememberResult;
+      let status: ChatMemoryStatus = written?.accepted ? 'ready' : 'empty';
+      if (written?.outcome === 'failed' || written?.warnings?.includes('assisted_extraction_failed'))
+        status = written.accepted > 0 ? 'degraded' : 'write-failed';
+      this.setMemoryState(status);
+      emit({
+        ...base, timestamp: Date.now(), status,
+        writeback: {
+          ...(request && { request }),
+          ...(request && 'requestSatisfied' in result && typeof result.requestSatisfied === 'boolean' &&
+            { satisfied: result.requestSatisfied }),
+          ...(written && { accepted: written.accepted, rejected: written.rejected }),
+          ...(written?.outcome && { outcome: written.outcome }),
+          ...(written?.warnings?.length && { warnings: written.warnings }),
+        },
+      });
     } catch (error) {
       const message = safeErrorMessage(error);
       this.setMemoryState('write-failed', message);
       emit({
         ...base,
-        type: 'memory_status',
-        phase: 'writeback',
+        timestamp: Date.now(),
         status: 'write-failed',
+        ...(request && { writeback: { request } }),
         error: message,
       });
     }
@@ -733,10 +874,11 @@ export class ChatSession {
   private requestApproval(
     request: { callId: string; tool: string; input: unknown },
     turnId: string,
-    emit: (event: ChatEvent) => void
+    emit: (event: ChatEvent) => void,
+    requireApproval: boolean
   ): Promise<boolean> {
     // 会话级放行过的工具直接通过，不再制造审批噪音（tool_call 事件仍然可见）。
-    if (this.sessionApprovedTools.has(request.tool)) {
+    if (!requireApproval && this.sessionApprovedTools.has(request.tool)) {
       return Promise.resolve(true);
     }
     emit({

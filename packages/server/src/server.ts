@@ -72,7 +72,7 @@ export async function startTachikomaServer(
   const wals = new Map<string, Promise<SessionWal>>();
   const subscribers = new Map<string, Set<ServerWebSocket<WsData>>>();
   const tickets = new Map<string, number>();
-  const pumps = new Set<Promise<void>>();
+  const sessionWork = new Map<string, Promise<unknown>>();
 
   const tokenBytes = new TextEncoder().encode(options.token);
   function authorized(request: Request): boolean {
@@ -95,7 +95,7 @@ export async function startTachikomaServer(
           try {
             const history = await engine.history(sessionId);
             if (history.length > 0) {
-              await loaded.destroy();
+              await loaded.clearFrames();
               for (const event of history) {
                 await loaded.append(event);
               }
@@ -147,40 +147,81 @@ export async function startTachikomaServer(
     return opened;
   }
 
-  /** server 是回合事件流的唯一消费者：先写 WAL 再扇出；返回首事件的 turnId */
-  async function startTurn(
-    session: ServerSessionPort,
-    text: string,
-    images?: { name?: string | undefined; mimeType: string; data: string }[]
-  ): Promise<string> {
-    const sessionWal = await wal(session.id);
-    const iterator = session
-      .send(text, images && images.length > 0 ? { images } : undefined)
-      [Symbol.asyncIterator]();
-    let first: IteratorResult<ChatEventWire>;
+  async function withSessionWork<T>(
+    sessionId: string,
+    work: (session: ServerSessionPort) => Promise<T>
+  ): Promise<T> {
+    if (sessionWork.has(sessionId)) throw new RpcFailure('conflict', 'Session is busy.');
+    const task = requireSession(sessionId).then(work);
+    sessionWork.set(sessionId, task);
     try {
-      first = await iterator.next();
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (/已有生成|already generating/iu.test(message)) {
-        throw new RpcFailure('conflict', message);
-      }
-      throw new RpcFailure('internal', message);
+      return await task;
+    } finally {
+      sessionWork.delete(sessionId);
     }
-    if (first.done) throw new RpcFailure('internal', 'Turn produced no events.');
-    const turnId = first.value.turnId;
-    broadcast(session.id, await sessionWal.append(first.value));
+  }
 
-    const pump = (async () => {
-      while (true) {
-        const next = await iterator.next();
-        if (next.done) break;
-        broadcast(session.id, await sessionWal.append(next.value));
-      }
-    })().catch(() => undefined);
-    pumps.add(pump);
-    void pump.finally(() => pumps.delete(pump));
-    return turnId;
+  async function withOpenSessionWal<T>(
+    sessionId: string,
+    work: (log: SessionWal) => T | Promise<T>
+  ): Promise<T> {
+    const session = sessions.get(sessionId);
+    const log = session && (await wal(sessionId));
+    if (!log || sessions.get(sessionId) !== session) {
+      throw new RpcFailure('not_found', 'Session is not open.');
+    }
+    return work(log);
+  }
+
+  /** Acknowledge the first durable event. Keep the session busy until its iterator closes. */
+  async function startTurn(
+    sessionId: string,
+    send: (session: ServerSessionPort) => AsyncIterable<ChatEventWire>,
+    turnId?: string
+  ): Promise<string> {
+    if (turnId && sessionWork.has(sessionId)) {
+      const log = await wals.get(sessionId);
+      if (sessions.has(sessionId) && log?.hasStartedTurn(turnId)) return turnId;
+      throw new RpcFailure('conflict', 'Session is busy.');
+    }
+    return new Promise<string>((resolve, reject) => {
+      void withSessionWork(sessionId, async (session) => {
+        const sessionWal = await wal(sessionId);
+        if (turnId && sessionWal.hasStartedTurn(turnId)) {
+          resolve(turnId);
+          return;
+        }
+        if (turnId) {
+          if (await sessionWal.isSendDiscarded(turnId))
+            throw new RpcFailure('conflict', 'This send was discarded before delivery.');
+          if (sessionWal.unconfirmedSends.has(turnId))
+            throw new RpcFailure(
+              'conflict',
+              'This send was dispatched without a confirmed receipt.'
+            );
+          sessionWal.unconfirmedSends.add(turnId);
+        }
+        let acknowledged = false;
+        try {
+          for await (const event of send(session)) {
+            if (turnId && (event.turnId !== turnId || event.sessionId !== sessionId))
+              throw new Error('Unexpected turn identity from engine.');
+            broadcast(sessionId, await sessionWal.append(event));
+            if (!acknowledged && (!turnId || sessionWal.hasStartedTurn(turnId))) {
+              acknowledged = true;
+              resolve(event.turnId);
+            }
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          throw new RpcFailure(
+            /已有生成|already generating/iu.test(message) ? 'conflict' : 'internal',
+            message
+          );
+        }
+        if (!acknowledged) throw new RpcFailure('internal', 'Turn produced no acknowledgement.');
+      }).catch(reject);
+    });
   }
 
   const handlers: { [M in RpcMethod]: (params: unknown) => Promise<unknown> } = {
@@ -201,6 +242,7 @@ export async function startTachikomaServer(
     'session.create': async (params) => {
       const parsed = RPC_METHODS['session.create'].params.parse(params);
       const session = await engine.createSession({
+        persistEmpty: true,
         ...(parsed.model ? { model: parsed.model } : {}),
         ...(parsed.thinkingLevel ? { thinkingLevel: parsed.thinkingLevel } : {}),
         ...(parsed.title ? { title: parsed.title } : {}),
@@ -216,6 +258,26 @@ export async function startTachikomaServer(
     'session.open': async (params) => {
       const parsed = RPC_METHODS['session.open'].params.parse(params);
       return summaryOf(await requireSession(parsed.sessionId));
+    },
+    'session.recoveryState': async (params) => {
+      const { sessionId, turnId } = RPC_METHODS['session.recoveryState'].params.parse(params);
+      return withOpenSessionWal(sessionId, (log) => ({
+        idleAtSeq: sessionWork.has(sessionId) ? null : log.lastReplaySeq,
+        ...(turnId && { acceptedTurnId: log.hasStartedTurn(turnId) ? turnId : null }),
+      }));
+    },
+    'session.resolveSend': async (params) => {
+      const { sessionId, turnId } = RPC_METHODS['session.resolveSend'].params.parse(params);
+      return withOpenSessionWal(sessionId, async (log) => {
+        const idleAtSeq = () => (sessionWork.has(sessionId) ? null : log.lastReplaySeq);
+        if (log.hasStartedTurn(turnId))
+          return { turnId, status: 'accepted', idleAtSeq: idleAtSeq() };
+        if (sessionWork.has(sessionId) || log.unconfirmedSends.has(turnId))
+          return { turnId, status: 'pending', idleAtSeq: null };
+        // Claim the same slot as session.send before the next await. One side wins, even before frame 1.
+        await withSessionWork(sessionId, () => log.discardSend(turnId));
+        return { turnId, status: 'discarded', idleAtSeq: idleAtSeq() };
+      });
     },
     'session.delete': async (params) => {
       const parsed = RPC_METHODS['session.delete'].params.parse(params);
@@ -237,8 +299,37 @@ export async function startTachikomaServer(
     },
     'session.send': async (params) => {
       const parsed = RPC_METHODS['session.send'].params.parse(params);
-      const session = await requireSession(parsed.sessionId);
-      return { turnId: await startTurn(session, parsed.text, parsed.images) };
+      if (parsed.workspaceFeedbackExcerpt !== undefined &&
+          (parsed.memoryRequest !== 'workspace-feedback' || !parsed.workspaceFeedbackExcerpt.trim() ||
+            !parsed.text.includes(parsed.workspaceFeedbackExcerpt)))
+        throw new RpcFailure('invalid_params', 'Workspace feedback must quote this user message.');
+      return {
+        turnId: await startTurn(
+          parsed.sessionId,
+          (session) =>
+            session.send(parsed.text, {
+              ...(parsed.turnId && { turnId: parsed.turnId }),
+              ...(parsed.references?.length ? { references: parsed.references } : {}),
+              ...(parsed.images?.length ? { images: parsed.images } : {}),
+              ...(parsed.memoryRequest && { memoryRequest: parsed.memoryRequest }),
+              ...(parsed.skipMemoryWriteback && { skipMemoryWriteback: true }),
+              ...(parsed.workspaceFeedbackExcerpt && { workspaceFeedbackExcerpt: parsed.workspaceFeedbackExcerpt }),
+              ...(parsed.requireApproval && { requireApproval: true }),
+              ...(parsed.readOnly && { readOnly: true }),
+              ...(parsed.allowUserInput && session.respondToUserInput
+                ? { allowUserInput: true }
+                : {}),
+            }),
+          parsed.turnId
+        ),
+      };
+    },
+    'session.respondToUserInput': async (params) => {
+      const { sessionId, turnId, callId, answer } =
+        RPC_METHODS['session.respondToUserInput'].params.parse(params);
+      return {
+        matched: sessions.get(sessionId)?.respondToUserInput?.(turnId, callId, answer) ?? false,
+      };
     },
     'session.abort': async (params) => {
       const parsed = RPC_METHODS['session.abort'].params.parse(params);
@@ -266,10 +357,42 @@ export async function startTachikomaServer(
       const session = await requireSession(parsed.sessionId);
       return { title: session.rename(parsed.title) };
     },
+    'session.prepareTitle': async (params) => {
+      const { sessionId, draftTitle } = RPC_METHODS['session.prepareTitle'].params.parse(params);
+      const session = await requireSession(sessionId);
+      if (!session.prepareTitle) throw new RpcFailure('unsupported', 'Session titles unavailable.');
+      if (!draftTitle) return session.prepareTitle(undefined, '');
+      const opening = await withOpenSessionWal(
+        sessionId,
+        (log) => log.read(0).find(({ event }) => event.type === 'user_message')?.event
+      );
+      return session.prepareTitle(draftTitle, opening?.type === 'user_message' ? opening.text : '');
+    },
+    'session.generateTitle': async (params) => {
+      const { sessionId, locale, revision } =
+        RPC_METHODS['session.generateTitle'].params.parse(params);
+      const session = await requireSession(sessionId);
+      if (!session.generateTitle)
+        throw new RpcFailure('unsupported', 'Session titles unavailable.');
+      return { title: await session.generateTitle(locale, revision) };
+    },
+    'session.getContext': async (params) => {
+      const { sessionId } = RPC_METHODS['session.getContext'].params.parse(params);
+      const session = await requireSession(sessionId);
+      if (!session.getContext) throw new RpcFailure('unsupported', 'Session context unavailable.');
+      return session.getContext();
+    },
+    'session.setContextWindow': async (params) => {
+      const { sessionId, model, tokens } =
+        RPC_METHODS['session.setContextWindow'].params.parse(params);
+      const session = await requireSession(sessionId);
+      if (!session.setContextWindow)
+        throw new RpcFailure('unsupported', 'Session context unavailable.');
+      return session.setContextWindow(tokens, model);
+    },
     'session.compact': async (params) => {
       const parsed = RPC_METHODS['session.compact'].params.parse(params);
-      const session = await requireSession(parsed.sessionId);
-      return session.compact(parsed.instructions);
+      return withSessionWork(parsed.sessionId, (session) => session.compact(parsed.instructions));
     },
     'memory.list': async () => {
       return { records: await engine.memoryList() };
@@ -284,6 +407,16 @@ export async function startTachikomaServer(
     },
     'memory.clear': async () => {
       return { deleted: await engine.memoryClear() };
+    },
+    'memory.saveWorkspaceFeedback': async (params) => {
+      if (!engine.memorySaveWorkspaceFeedback) throw new RpcFailure('unsupported', 'Workspace feedback unavailable.');
+      const { text } = RPC_METHODS['memory.saveWorkspaceFeedback'].params.parse(params);
+      return { memoryId: await engine.memorySaveWorkspaceFeedback(text) };
+    },
+    'memory.setActive': async (params) => {
+      if (!engine.memorySetActive) throw new RpcFailure('unsupported', 'Memory archiving unavailable.');
+      const { memoryId, memoryType, active, expectedUpdatedAt } = RPC_METHODS['memory.setActive'].params.parse(params);
+      return { applied: await engine.memorySetActive({ memoryId, memoryType, active, ...(expectedUpdatedAt && { expectedUpdatedAt }) }) };
     },
   };
 
@@ -413,7 +546,7 @@ export async function startTachikomaServer(
       await session.close().catch(() => undefined);
     }
     sessions.clear();
-    await Promise.allSettled([...pumps]);
+    await Promise.allSettled(sessionWork.values());
     await server.stop(true);
   }
 

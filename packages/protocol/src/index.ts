@@ -3,7 +3,11 @@ export type { Capability } from './version.ts';
 
 export {
   compactionResultSchema,
+  contextPolicySchema,
+  contextDefaultsSchema,
+  contextSnapshotSchema,
   memoryRecordSchema,
+  memoryRequestSchema,
   memorySnapshotSchema,
   memoryStatusSchema,
   modelListingSchema,
@@ -13,11 +17,16 @@ export {
   thinkingLevelSchema,
   toolsetSchema,
   usageSchema,
+  textReferenceSchema,
+  referenceMetaSchema,
   workspaceStateSchema,
 } from './dto.ts';
 export type {
   CompactionResult,
+  ContextPolicy,
+  ContextSnapshot,
   MemoryRecord,
+  MemoryRequest,
   MemorySnapshot,
   MemoryStatus,
   ModelListing,
@@ -27,6 +36,8 @@ export type {
   ThinkingLevel,
   Toolset,
   Usage,
+  TextReference,
+  ReferenceMeta,
   WorkspaceState,
 } from './dto.ts';
 

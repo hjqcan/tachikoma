@@ -1,8 +1,14 @@
-import { fauxAssistantMessage } from '@earendil-works/pi-ai';
+import {
+  fauxAssistantMessage,
+  fauxToolCall,
+  getCurrentSystemPrompt,
+  getCurrentTools,
+  type TranscriptContext,
+} from '@earendil-works/pi-ai';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { describe, expect, it } from 'bun:test';
 import { createSQLiteDocumentStore } from 'goodmemory';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { ChatEngine } from '../src';
@@ -26,7 +32,7 @@ function recallText(messages: unknown[]): string[] {
 describe('memory integrity through ChatEngine and SQLite', () => {
   it('injects only fresh recall, drops forgotten snapshots, and never persists new snapshots', async () => {
     const harness = await createFauxHarness();
-    const contexts: unknown[][] = [];
+    const contexts: TranscriptContext['messages'][] = [];
     try {
       harness.faux.setResponses(
         Array.from({ length: 4 }, () => (context) => {
@@ -37,6 +43,7 @@ describe('memory integrity through ChatEngine and SQLite', () => {
       const engine = new ChatEngine(
         {
           dataDir: harness.dataDir,
+          workDir: harness.dataDir,
           model: { provider: harness.faux.provider.id, model: 'chat' },
           memory: { userId: 'fresh-recall-user' },
         },
@@ -44,16 +51,87 @@ describe('memory integrity through ChatEngine and SQLite', () => {
       );
       const session = await engine.createSession();
       await collect(session.send('请记住项目代号=Tachikoma。'));
-      await collect(session.send('项目代号是什么？'));
+      await collect(session.send('项目代号是什么？', { allowUserInput: true }));
       await collect(session.send('再说一次项目代号是什么？'));
       const record = (await engine.memoryList()).find((item) => item.type === 'fact');
       expect(record).toBeDefined();
       expect(await engine.memoryForget(record!.id)).toBeTrue();
       await collect(session.send('现在项目代号是什么？'));
       expect(contexts.map(recallText).map((messages) => messages.length)).toEqual([0, 1, 1, 0]);
+      // Granting the question tool with fresh recall must not rewrite the first request.
+      expect(contexts[1]!.slice(0, contexts[0]!.length)).toEqual(contexts[0]!);
+      expect(contexts[2]!.slice(0, contexts[1]!.length)).toEqual(contexts[1]!);
+      expect(
+        contexts.map((messages) =>
+          getCurrentTools(messages).some((tool) => tool.name === 'request_user_input')
+        )
+      ).toEqual([false, true, false, false]);
       await session.close();
       const [info] = await SessionManager.list(harness.dataDir, join(harness.dataDir, 'sessions'));
       expect(await readFile(info!.path, 'utf8')).not.toContain('tachikoma-recalled-memory');
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
+  it('reuses a post-compaction tool exchange when the next turn recalls the same fact', async () => {
+    const harness = await createFauxHarness({
+      tokenSize: { min: 1000, max: 1000 },
+      models: [{ id: 'chat', contextWindow: 200_000 }],
+    });
+    try {
+      const memory = { databasePath: join(harness.dataDir, 'memory.sqlite'), userId: 'cache-user' };
+      const runtime = createChatMemoryRuntime(memory);
+      await runtime.memory!.remember({
+        scope: runtime.scope('seed'),
+        messages: [{ role: 'user', content: '请记住项目代号=雾港。' }],
+      });
+      const files = ['ledger.md', 'closing.md'];
+      await writeFile(
+        join(harness.dataDir, files[0]!),
+        'a long history of the port\n'.repeat(1100)
+      );
+      await writeFile(join(harness.dataDir, files[1]!), 'LAST_TOOL_SURVIVOR');
+      const requests: TranscriptContext['messages'][] = [];
+      harness.faux.setResponses(
+        Array.from({ length: 10 }, () => (context) => {
+          if (!getCurrentSystemPrompt(context.messages).includes('You have read-only tools'))
+            return fauxAssistantMessage('Earlier ledger entries summarized.');
+          const path = files[requests.length];
+          requests.push(context.messages);
+          return path
+            ? fauxAssistantMessage([fauxToolCall('read', { path })], { stopReason: 'toolUse' })
+            : fauxAssistantMessage('Ready.');
+        })
+      );
+      const engine = new ChatEngine(
+        {
+          dataDir: harness.dataDir,
+          workDir: harness.dataDir,
+          memory,
+          model: { provider: harness.faux.provider.id, model: 'chat' },
+          contextDefaults: {
+            fallback: { autoCompact: true, windowTokens: 8200, thresholdPercent: 80 },
+            models: {},
+          },
+        },
+        { modelRuntime: harness.modelRuntime }
+      );
+      const session = await engine.createSession();
+      const question = '项目代号是什么？';
+      const events = await collect(session.send(question));
+      expect(events).toContainEqual(
+        expect.objectContaining({ type: 'compaction', phase: 'complete' })
+      );
+      const previous = requests.at(-1)!;
+      expect(JSON.stringify(previous)).not.toContain(question);
+      expect(JSON.stringify(previous.at(-1))).toContain('LAST_TOOL_SURVIVOR');
+      expect(recallText(previous)).toHaveLength(1);
+
+      await collect(session.send('项目代号是什么？再说一次。'));
+      expect(requests.at(-1)!.slice(0, previous.length)).toEqual(previous);
+      expect(recallText(requests.at(-1)!)).toHaveLength(1);
+      await session.close();
     } finally {
       await harness.cleanup();
     }

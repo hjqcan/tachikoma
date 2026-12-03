@@ -1,4 +1,4 @@
-import type { AISDKModelConfig, GoodMemory, MemoryScope } from 'goodmemory';
+import type { AISDKModelConfig, ExportMemoryResult, GoodMemory, MemoryScope } from 'goodmemory';
 import {
   createAISDKEmbeddingAdapter,
   createDeterministicMemoryExtractor,
@@ -18,7 +18,7 @@ import type {
 export interface CreateChatMemoryRuntimeInput {
   databasePath: string;
   userId: string;
-  /** 质量档（可选）：任一适配器配置即启用 GoodMemory 'recommended' 检索预设 */
+  /** 配置神经向量时启用 recommended 检索；辅助抽取可单独使用。 */
   embedding?: ChatMemoryEmbeddingConfig;
   extractor?: ChatMemoryModelConfig;
 }
@@ -90,6 +90,8 @@ export interface ChatMemoryRecord {
     | 'experience'
     | 'profile';
   content: string;
+  sourceExcerpt?: string;
+  updatedAt?: string;
   tags?: string[];
   importance?: number;
   createdAt?: string;
@@ -118,6 +120,7 @@ function recordContent(record: Record<string, unknown>): string {
   if (typeof record.content === 'string') return record.content;
   if (typeof record.summary === 'string') return record.summary;
   if (typeof record.rule === 'string') return record.rule;
+  if (typeof record.excerpt === 'string') return record.excerpt;
   if (typeof record.title === 'string') {
     return typeof record.pointer === 'string'
       ? `${record.title} — ${record.pointer}`
@@ -167,8 +170,67 @@ export function projectMemoryProfile(profile: unknown): ChatMemoryRecord[] {
   ];
 }
 
+/** Verified excerpts are for the author's local management view, separate from model context. */
+export function projectAuthorExcerpts(durable: ExportMemoryResult['durable'], scope: MemoryScope) {
+  const owns = (record: MemoryScope) => record.userId === scope.userId && record.tenantId === scope.tenantId &&
+    record.workspaceId === scope.workspaceId && record.agentId === scope.agentId;
+  const sources = (durable.sourceMessages ?? []).filter((s) => s.role === 'user' && owns(s));
+  const byId = new Map(sources.map((s) => [s.id, s]));
+  const bySession = new Map<string, typeof sources>();
+  for (const source of sources) {
+    if (!source.sessionId) continue;
+    const messages = bySession.get(source.sessionId);
+    if (messages) messages.push(source);
+    else bySession.set(source.sessionId, [source]);
+  }
+  const rules = new Map(durable.feedback.filter((r) => owns(r) && r.appliesTo === 'workspace' &&
+    r.source.method === 'explicit' && r.tags?.includes('workspace-feedback')).map((r) => [r.id, r]));
+  const excerpts = new Map<string, { text: string; sessionId?: string }>();
+  const linked = new Set<string>();
+  const store = (id: string, text: string, sessionId?: string, rule?: string) => {
+    if (text.length > 480) {
+      const start = rule ? Math.max(0, text.indexOf(rule) - 60) : 0;
+      text = (start ? '…' : '') + text.slice(start, start + 478) + (text.length > start + 478 ? '…' : '');
+    }
+    excerpts.set(id, { text, ...(sessionId && { sessionId }) });
+  };
+  for (const e of durable.evidence) {
+    for (const id of e.linkedMemoryIds) linked.add(id);
+    if (!owns(e) || e.kind !== 'conversation_excerpt' || e.sourceRecordIds?.length !== 1 || !e.excerpt) continue;
+    const source = byId.get(e.sourceRecordIds[0]!);
+    if (!source || source.sessionId !== e.sessionId || !e.sourceMessageIds.includes(source.sourceMessageId ?? source.id)) continue;
+    const clipped = e.excerpt.length > 16 && e.excerpt.endsWith('...') ? e.excerpt.slice(0, -3) : undefined;
+    for (const id of e.linkedMemoryIds) {
+      const rule = rules.get(id);
+      if (rule && rule.sessionId === source.sessionId && rule.evidence?.includes(e.id) &&
+          (e.excerpt === rule.rule || (clipped && rule.rule.startsWith(clipped))) && source.content.includes(rule.rule)) {
+        store(id, source.content, source.sessionId, rule.rule);
+      } else if (source.content.includes(e.excerpt) || (clipped && source.content.startsWith(clipped))) {
+        store(id, e.excerpt, source.sessionId);
+      }
+    }
+  }
+  // Earlier releases stored confirmed rules without evidence IDs. Match verbatim only
+  // within their originating session; multiple author messages leave attribution ambiguous.
+  for (const rule of rules.values()) {
+    if (!rule.sessionId || !rule.rule || rule.evidence?.length || linked.has(rule.id)) continue;
+    const matches = (bySession.get(rule.sessionId) ?? []).filter((s) =>
+      s.content.trim() === rule.rule || (rule.rule.length >= 12 && s.content.includes(rule.rule)));
+    const first = matches[0];
+    // Replaying the same turn can leave two ingestion rows for one unchanged author message.
+    if (first && matches.every((s) => s === first ||
+      (first.sourceMessageId && s.sourceMessageId === first.sourceMessageId && s.content === first.content))) {
+      store(rule.id, first.content, rule.sessionId, rule.rule);
+    }
+  }
+  return excerpts;
+}
+
 /** 把 exportMemory/recall 的记录桶投影成扁平行；未知桶与非记录条目静默跳过 */
-export function projectMemoryBuckets(buckets: unknown): ChatMemoryRecord[] {
+export function projectMemoryBuckets(
+  buckets: unknown,
+  excerpts?: ReadonlyMap<string, { text: string; sessionId?: string }>
+): ChatMemoryRecord[] {
   if (!buckets || typeof buckets !== 'object') return [];
   const rows: ChatMemoryRecord[] = [];
   for (const [bucket, type] of Object.entries(MEMORY_BUCKETS)) {
@@ -178,10 +240,13 @@ export function projectMemoryBuckets(buckets: unknown): ChatMemoryRecord[] {
       if (!entry || typeof entry !== 'object') continue;
       const record = entry as Record<string, unknown>;
       if (typeof record.id !== 'string') continue;
+      const source = excerpts?.get(record.id);
       rows.push({
         id: record.id,
         type,
         content: recordContent(record),
+        ...(source && source.sessionId === record.sessionId && { sourceExcerpt: source.text }),
+        ...(typeof record.updatedAt === 'string' && { updatedAt: record.updatedAt }),
         ...(Array.isArray(record.tags)
           ? { tags: record.tags.filter((t) => typeof t === 'string') }
           : {}),
@@ -210,7 +275,8 @@ function truncate(text: string): string {
  */
 export function projectRecalledMemories(
   recall: unknown,
-  recordRefs: readonly string[] = []
+  recordRefs: readonly string[] = [],
+  deliveredWorkspaceFeedbackIds?: readonly string[]
 ): ChatRecalledMemory[] {
   const result = recall && typeof recall === 'object' ? (recall as Record<string, unknown>) : {};
   const hits = (result.metadata as { hits?: unknown } | undefined)?.hits;
@@ -238,6 +304,9 @@ export function projectRecalledMemories(
       const { id, type, score } = hit as { id?: unknown; type?: unknown; score?: unknown };
       if (typeof id !== 'string' || typeof type !== 'string') continue;
       const source = findById(id);
+      if (deliveredWorkspaceFeedbackIds && type === 'feedback' && source &&
+          Array.isArray(source.tags) && source.tags.includes('workspace-feedback') &&
+          !deliveredWorkspaceFeedbackIds.includes(id)) continue;
       rows.push({
         id,
         type,
@@ -267,12 +336,10 @@ export function projectRecalledMemories(
 }
 
 export function createChatMemoryRuntime(input: CreateChatMemoryRuntimeInput): ChatMemoryRuntime {
-  const qualityTier = Boolean(input.embedding ?? input.extractor);
   const memory = createGoodMemory({
     storage: { provider: 'sqlite', url: input.databasePath },
-    // 质量档启用 'recommended' 检索预设（语义候选 + 会话式写回抽取）；
-    // 零成本档不设该键，缺省行为逐字节不变。
-    ...(qualityTier ? { retrieval: { preset: 'recommended' as const } } : {}),
+    // 本地哈希向量与 recommended 的词项通道重复。单独启用抽取器时保留本地检索。
+    ...(input.embedding ? { retrieval: { preset: 'recommended' as const } } : {}),
     adapters: {
       assistedExtractor: input.extractor
         ? createLLMMemoryExtractor({ model: resolveMemoryModel('extractor', input.extractor) })
@@ -287,7 +354,8 @@ export function createChatMemoryRuntime(input: CreateChatMemoryRuntimeInput): Ch
         : createLocalEmbeddingAdapter(),
     },
   });
-  const kit = createGoodMemoryRuntimeKit({ memory });
+  const kitOptions = { memory, stableFactOrder: true, includeWorkspaceFeedback: true };
+  const kit = createGoodMemoryRuntimeKit(kitOptions);
 
   return {
     databasePath: input.databasePath,

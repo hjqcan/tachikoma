@@ -1,3 +1,4 @@
+import { contextDefaultsSchema } from '@hjqcan/tachikoma-protocol';
 /**
  * engined 的 env → 引擎配置组装（纯函数，可离线测试）。
  *
@@ -102,6 +103,9 @@ export function enginedOptionsFromEnv(
   return {
     dataDir,
     engineConfig: {
+      ...(env.TACHIKOMA_CONTEXT_POLICIES && {
+        contextDefaults: contextDefaultsSchema.parse(JSON.parse(env.TACHIKOMA_CONTEXT_POLICIES)),
+      }),
       dataDir,
       ...(configDir ? { configDir } : {}),
       ...(merged.model ? { model: merged.model } : {}),

@@ -38,7 +38,7 @@ async function turn(session: ChatSession, text: string): Promise<ChatEvent[]> {
     !memoryEvents.some(
       (event) => event.phase === 'recall' && ['empty', 'recalled'].includes(event.status)
     ) ||
-    !memoryEvents.some((event) => event.phase === 'writeback' && event.status === 'ready')
+    !memoryEvents.some((event) => event.phase === 'writeback' && ['ready', 'empty'].includes(event.status))
   ) {
     throw new Error(`Memory pipeline did not complete: ${JSON.stringify(memoryEvents)}`);
   }

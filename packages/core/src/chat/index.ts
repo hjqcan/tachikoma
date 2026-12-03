@@ -10,12 +10,15 @@ export type {
 } from './presets.ts';
 export { CHAT_REASONING_SUMMARIES, CHAT_THINKING_LEVELS } from './types.ts';
 export type { ChatMemoryRecord } from './memory.ts';
+export type { ReferenceMeta, TextReference } from './text-references.ts';
 export type { ChatSystemPromptOptions } from './system-prompt.ts';
 export type {
   ChatAttachmentMeta,
   ChatCompactionEvent,
   ChatCompactionResult,
   ChatEngineConfig,
+  ChatContextDefaults,
+  ChatContextPolicy,
   ChatEvent,
   ChatImageAttachment,
   ChatMemoryConfig,
@@ -41,6 +44,7 @@ export type {
   ChatToolApprovalRequestEvent,
   ChatToolApprovalResolvedEvent,
   ChatToolCallEvent,
+  ChatToolInputProgressEvent,
   ChatToolResultEvent,
   ChatToolset,
   ChatToolUpdateEvent,

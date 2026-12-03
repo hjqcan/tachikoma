@@ -10,15 +10,28 @@ export const CAPABILITIES = [
   'reasoning',
   'tools',
   'approvals',
+  'turn-approval',
+  'turn-read-only',
+  'user-input',
   'memory',
   'compaction',
+  'session-context',
+  'session-titles',
   'session-replay',
+  'session-recovery',
+  'send-receipts',
+  'send-resolution',
   // session.create 接受 workDir/toolset（会话级工具授予）；summary 携带 workspace
   'session-workspace',
   // memory.list/search/forget/clear 管理面 + memory_status 的 recalled 明细
   'memory-management',
+  // Explicit user writeback and per-turn durable write receipts.
+  'memory-writeback',
+  'turn-memory-writeback',
+  'memory-curation',
   // session.send 接受 images（base64）；user_message 事件携带附件元数据
   'image-input',
+  'text-references',
   // session.create 接受 skills（显式路径授予，要求 workDir）；summary 携带已加载 skills
   'skills',
 ] as const;

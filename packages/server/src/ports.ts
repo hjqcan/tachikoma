@@ -6,7 +6,9 @@
 import type {
   ChatEventWire,
   CompactionResult,
+  ContextSnapshot,
   MemoryRecord,
+  MemoryRequest,
   MemorySnapshot,
   ModelListing,
   ModelRef,
@@ -31,20 +33,37 @@ export interface ServerSessionPort {
     text: string,
     options?: {
       signal?: AbortSignal;
+      turnId?: string;
+      allowUserInput?: boolean;
+      requireApproval?: boolean;
+      readOnly?: boolean;
+      memoryRequest?: MemoryRequest;
+      skipMemoryWriteback?: true;
+      workspaceFeedbackExcerpt?: string;
+      references?: import('@hjqcan/tachikoma-protocol').TextReference[];
       images?: { name?: string | undefined; mimeType: string; data: string }[];
     }
   ): AsyncGenerator<ChatEventWire>;
   abort(): Promise<boolean>;
+  respondToUserInput?(turnId: string, callId: string, answer: string): boolean;
   respondToApproval(callId: string, approved: boolean, scope?: 'call' | 'session'): boolean;
   setModel(model: ModelRef): Promise<ModelRef>;
   setThinkingLevel(level: ThinkingLevel): ThinkingLevel;
   rename(title: string): string;
+  prepareTitle?(
+    draftTitle: string | undefined,
+    opening: string
+  ): { title: string | null; revision?: string };
+  generateTitle?(locale: 'zh-CN' | 'en', revision?: string): Promise<string | null>;
+  getContext?(): ContextSnapshot;
+  setContextWindow?(tokens: number | null, model: ModelRef): ContextSnapshot;
   compact(instructions?: string): Promise<CompactionResult>;
   close(): Promise<void>;
 }
 
 export interface ServerEnginePort {
   createSession(init?: {
+    persistEmpty?: boolean;
     model?: ModelRef;
     thinkingLevel?: ThinkingLevel;
     title?: string;
@@ -64,5 +83,9 @@ export interface ServerEnginePort {
   memoryList(): Promise<MemoryRecord[]>;
   memorySearch(query: string): Promise<MemoryRecord[]>;
   memoryForget(memoryId: string): Promise<boolean>;
+  memorySaveWorkspaceFeedback?(text: string): Promise<string>;
+  memorySetActive?(input: {
+    memoryId: string; memoryType: 'fact' | 'preference' | 'feedback'; active: boolean; expectedUpdatedAt?: string;
+  }): Promise<boolean>;
   memoryClear(): Promise<number>;
 }

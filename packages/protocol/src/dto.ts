@@ -5,11 +5,46 @@
 
 import { z } from 'zod';
 
+export const referenceMetaSchema = z.strictObject({
+  path: z.string().min(1), label: z.string().min(1), version: z.string().min(1), revision: z.string().min(1),
+});
+export const textReferenceSchema = referenceMetaSchema.extend({ text: z.string() });
+export type TextReference = z.infer<typeof textReferenceSchema>;
+export type ReferenceMeta = z.infer<typeof referenceMetaSchema>;
+
 export const modelRefSchema = z.strictObject({
   provider: z.string(),
   model: z.string(),
 });
 export type ModelRef = z.infer<typeof modelRefSchema>;
+
+export const contextPolicySchema = z.strictObject({
+  windowTokens: z.number().int().positive().nullable(),
+  autoCompact: z.boolean(),
+  thresholdPercent: z.number().int().min(50).max(95),
+  /** Route's normal working window when the physical model also supports a larger tier. */
+  catalogWindow: z.number().int().positive().optional(),
+});
+export type ContextPolicy = z.infer<typeof contextPolicySchema>;
+export const contextDefaultsSchema = z.strictObject({
+  fallback: contextPolicySchema,
+  models: z.record(z.string(), contextPolicySchema),
+});
+export const contextSnapshotSchema = z.strictObject({
+  model: modelRefSchema,
+  usedTokens: z.number().int().nonnegative(),
+  estimated: z.boolean(),
+  hasHistory: z.boolean(),
+  // Zero denotes a virtual route with no reported physical window yet.
+  windowTokens: z.number().int().nonnegative(),
+  defaultWindow: z.number().int().nonnegative(),
+  maxWindow: z.number().int().nonnegative(),
+  budget: z.number().int().positive().nullable(),
+  autoCompact: z.boolean(),
+  thresholdTokens: z.number().int().nonnegative(),
+  pending: z.boolean(),
+});
+export type ContextSnapshot = z.infer<typeof contextSnapshotSchema>;
 
 export const modelListingSchema = z.strictObject({
   provider: z.string(),
@@ -46,6 +81,8 @@ export const usageSchema = z.strictObject({
     cacheRead: z.number(),
     cacheWrite: z.number(),
     total: z.number(),
+    /** Pi 区分服务商返回的账单金额与本地按费率估算的总价。 */
+    totalFromProvider: z.boolean().optional(),
   }),
 });
 export type Usage = z.infer<typeof usageSchema>;
@@ -77,6 +114,8 @@ export const memoryStatusSchema = z.enum([
   'write-failed',
 ]);
 export type MemoryStatus = z.infer<typeof memoryStatusSchema>;
+export const memoryRequestSchema = z.enum(['remember', 'workspace-feedback']);
+export type MemoryRequest = z.infer<typeof memoryRequestSchema>;
 
 /** 记忆管理面的扁平记录行（GoodMemory 各桶投影；score 仅搜索结果携带） */
 export const memoryRecordSchema = z.strictObject({
@@ -92,6 +131,8 @@ export const memoryRecordSchema = z.strictObject({
     'profile',
   ]),
   content: z.string(),
+  sourceExcerpt: z.string().optional(),
+  updatedAt: z.string().optional(),
   tags: z.array(z.string()).optional(),
   importance: z.number().optional(),
   createdAt: z.string().optional(),

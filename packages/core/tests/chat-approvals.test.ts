@@ -5,9 +5,9 @@
  * 超时默认拒绝、abort 连带拒绝、路径守卫先于审批。
  */
 
-import { fauxAssistantMessage, fauxToolCall } from '@earendil-works/pi-ai';
+import { fauxAssistantMessage, fauxToolCall, getCurrentTools } from '@earendil-works/pi-ai';
 import { describe, expect, it } from 'bun:test';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -58,6 +58,40 @@ async function collectWithApprovals(
 }
 
 describe('第二圈：工具审批门', () => {
+  it('长工具输入在调用和审批前报告字符数；进度既不携带正文也不提前写文件', async () => {
+    const harness = await createFauxHarness({ tokenSize: { min: 8, max: 8 } });
+    const workDir = await makeWorkspace();
+    try {
+      const args = { path: 'private-note.txt', content: '未交稿'.repeat(1000) };
+      harness.faux.setResponses([
+        fauxAssistantMessage([fauxToolCall('write', args)], { stopReason: 'toolUse' }),
+        fauxAssistantMessage('收到了。'),
+      ]);
+      const session = await codingEngine(harness, workDir).createSession();
+      try {
+        const events = await collectWithApprovals(session, '试写', request => {
+          expect(existsSync(join(workDir, args.path))).toBeFalse();
+          session.respondToApproval(request.callId, false);
+        });
+        const call = events.findIndex(e => e.type === 'tool_call');
+        const progress = events.filter(e => e.type === 'tool_input_progress');
+        expect(progress.length).toBeGreaterThan(1);
+        expect(progress.length).toBeLessThan(6);
+        expect(events.indexOf(progress.at(-1)!)).toBeLessThan(call);
+        expect(progress.every((e, i) => e.tool === 'write' && e.callId === progress[0]?.callId &&
+          e.characters <= JSON.stringify(args).length && (!i || e.characters >= progress[i - 1]!.characters * 2))).toBeTrue();
+        expect(JSON.stringify(progress)).not.toContain(args.path);
+        expect(JSON.stringify(progress)).not.toContain('未交稿');
+        expect(existsSync(join(workDir, args.path))).toBeFalse();
+      } finally {
+        await session.close();
+      }
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+      await harness.cleanup();
+    }
+  });
+
   it('coding 工具集激活七件套；read 免审批不产生审批事件', async () => {
     const harness = await createFauxHarness();
     const workDir = await makeWorkspace();
@@ -278,6 +312,22 @@ describe('第二圈：会话级放行（scope session）', () => {
       expect(results.every((event) => event.type === 'tool_result' && !event.isError)).toBeTrue();
       expect(existsSync(join(workDir, 'a.txt'))).toBeTrue();
       expect(existsSync(join(workDir, 'b.txt'))).toBeTrue();
+      const write = (value: string) => fauxAssistantMessage(
+        [fauxToolCall('write', { path: 'a.txt', content: value })], { stopReason: 'toolUse' }
+      );
+      harness.faux.setResponses([write('candidate'), fauxAssistantMessage('Done.')]);
+      const review: ChatEvent[] = [];
+      for await (const event of session.send('Preview this change', { requireApproval: true })) {
+        review.push(event);
+        if (event.type === 'tool_approval_request') session.respondToApproval(event.callId, false);
+      }
+      expect(review.find(event => event.type === 'user_message')).toMatchObject({ requireApproval: true });
+      expect(review.filter(event => event.type === 'tool_approval_request')).toHaveLength(1);
+      expect(await readFile(join(workDir, 'a.txt'), 'utf8')).toBe('one');
+      harness.faux.setResponses([write('normal'), fauxAssistantMessage('Done.')]);
+      const ordinary = await collectWithApprovals(session, 'Resume normal writing');
+      expect(ordinary.some(event => event.type === 'tool_approval_request')).toBeFalse();
+      expect(await readFile(join(workDir, 'a.txt'), 'utf8')).toBe('normal');
       await session.close();
     } finally {
       await rm(workDir, { recursive: true, force: true });
@@ -356,4 +406,42 @@ describe('第二圈：bash 超时策略', () => {
       await harness.cleanup();
     }
   });
+});
+
+it('generates a read-only draft in a coding session and restores the original tools afterwards', async () => {
+  const harness = await createFauxHarness();
+  const workDir = await makeWorkspace();
+  try {
+    const session = await codingEngine(harness, workDir).createSession();
+    const advertised: string[][] = [];
+    harness.faux.setResponses([
+      (context) => {
+        advertised.push(getCurrentTools(context.messages).map((tool) => tool.name));
+        return fauxAssistantMessage(
+          [fauxToolCall('write', { path: 'hello.txt', content: 'wrong' })],
+          { stopReason: 'toolUse' }
+        );
+      },
+      fauxAssistantMessage('candidate'),
+      (context) => {
+        advertised.push(getCurrentTools(context.messages).map((tool) => tool.name));
+        return fauxAssistantMessage('normal');
+      },
+    ]);
+    const events: ChatEvent[] = [];
+    for await (const event of session.send('only propose', {
+      readOnly: true,
+      allowUserInput: true,
+    }))
+      events.push(event);
+    expect(await readFile(join(workDir, 'hello.txt'), 'utf8')).toBe('SEED\n');
+    expect(events.some((event) => event.type === 'tool_approval_request')).toBe(false);
+    await collectWithApprovals(session, 'normal turn');
+    expect(advertised[0]?.sort()).toEqual(['find', 'grep', 'ls', 'read']);
+    expect(advertised[1]).toContain('edit');
+    await session.close();
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+    await harness.cleanup();
+  }
 });

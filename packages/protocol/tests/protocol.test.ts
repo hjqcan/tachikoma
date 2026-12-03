@@ -30,6 +30,20 @@ import {
 } from './fixtures';
 
 describe('round-trip 恒等', () => {
+  it.each([true, false])('兼容接口的费用来源标记 %p 保留完成帧及其序号', (totalFromProvider) => {
+    const terminal = eventFixtures.find((event) => event.type === 'message_complete');
+    if (!terminal) throw new Error('缺少完成帧样例');
+    const event = {
+      ...terminal,
+      usage: { ...terminal.usage, cost: { ...terminal.usage.cost, totalFromProvider } },
+    };
+    const frame = { ...frameFixture, event };
+    expect(parseSessionEventFrame(JSON.parse(JSON.stringify(frame)))).toEqual({
+      ok: true,
+      known: true,
+      frame,
+    });
+  });
   it('每个事件 JSON 往返后 parse 与原值 deep-equal', () => {
     for (const fixture of eventFixtures) {
       const parsed = chatEventWireSchema.parse(JSON.parse(JSON.stringify(fixture)));

@@ -59,11 +59,13 @@ describe('ChatSession', () => {
       ).toBe('final answer');
       expect(complete.status).toBe('success');
       expect(complete.content).toBe('final answer');
-      expect(complete.usage.input).toBeGreaterThan(0);
-      expect(complete.usage.output).toBeGreaterThan(0);
-      expect(complete.usage.cacheRead).toBeGreaterThanOrEqual(0);
-      expect(complete.usage.cacheWrite).toBeGreaterThanOrEqual(0);
-      expect(complete.usage.totalTokens).toBeGreaterThan(0);
+      // On a fresh session pi's faux provider counts the first prompt as a cache write.
+      const { input, output, cacheRead, cacheWrite, totalTokens } = complete.usage;
+      expect(input).toBe(0);
+      expect(output).toBeGreaterThan(0);
+      expect(cacheRead).toBe(0);
+      expect(cacheWrite).toBeGreaterThan(0);
+      expect(totalTokens).toBe(input + output + cacheRead + cacheWrite);
       expect(complete.usage.cost).toEqual({
         input: 0,
         output: 0,
@@ -122,6 +124,46 @@ describe('ChatSession', () => {
       expect(JSON.stringify(events)).not.toContain(base64);
       expect(terminal(events).status).toBe('success');
       await session.close();
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
+  it('delivers the selected text edition for one turn and replays only its attribution', async () => {
+    const harness = await createFauxHarness();
+    try {
+      const inputs: string[] = [];
+      const reference = {
+        label: '周兰',
+        path: 'canon/characters/周兰.md',
+        version: '第1章回写时',
+        revision: '5ca1b7d',
+        text: '截自旧卡的唯一句子：委托尚未核实。',
+      };
+      const { text: snapshot, ...metadata } = reference;
+      harness.faux.setResponses([1, 2].map(() => (context) => {
+        inputs.push(JSON.stringify(context.messages));
+        return fauxAssistantMessage('收到。');
+      }));
+      const engine = new ChatEngine({
+        dataDir: harness.dataDir,
+        model: { provider: harness.faux.provider.id, model: 'chat' },
+        memory: false,
+      }, { modelRuntime: harness.modelRuntime });
+      const session = await engine.createSession();
+      const first = await collect(session.send('昨晚她知道什么？', { references: [reference] }));
+      const second = await collect(session.send('翻到下一章。'));
+      expect(terminal(first).status).toBe('success');
+      expect(terminal(second).status).toBe('success');
+      expect(first[0]).toMatchObject({ type: 'user_message', text: '昨晚她知道什么？', references: [metadata] });
+      expect(JSON.stringify(first)).not.toContain(snapshot);
+      expect(inputs[0]).toContain(snapshot);
+      expect(inputs[1]).not.toContain(snapshot);
+      await session.close();
+      const users = (await engine.history(session.id)).filter((event) => event.type === 'user_message');
+      expect(users.map((event) => event.text)).toEqual(['昨晚她知道什么？', '翻到下一章。']);
+      expect(users[0]?.references).toEqual([metadata]);
+      expect(users[1]?.references).toBeUndefined();
     } finally {
       await harness.cleanup();
     }

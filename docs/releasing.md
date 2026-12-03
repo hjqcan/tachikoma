@@ -25,6 +25,11 @@
 
 ## 每次发布
 
+pi 1.7.0 的 SDK 和 MCP 都固定依赖旧版
+`cross-spawn`，其预构建 CLI 和 RPC 也内嵌了旧代码。core 构建时将这两个 npm 包的未打包模块、资源、类型和许可证放入
+`dist/node_modules/@earendil-works/`，CLI 和 RPC 使用上游提供的未打包入口。运行依赖在 core 的清单中声明，因此安装 tarball 即可取得修复版本。工作区的
+`overrides` 用于源码开发。打包验收会从独立安装的 SDK 和 MCP 核对实际载入的版本。
+
 ```bash
 # 1. 版本对齐（手动编辑：protocol/core/server/cli 四个 package.json、根 package.json、
 #    core src/index.ts 的 VERSION 常量，以及 bun.lock 的对应 workspace version。

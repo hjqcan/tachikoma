@@ -3,7 +3,7 @@
  * 一次 write 工具调用（触发审批）+ 收尾文本。
  */
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from '@earendil-works/pi-ai';
-import { ModelRuntime } from '@earendil-works/pi-coding-agent';
+import { ModelRuntime } from './packaged-model-runtime.ts';
 
 const modelRuntime = await ModelRuntime.create({
   allowModelNetwork: false,

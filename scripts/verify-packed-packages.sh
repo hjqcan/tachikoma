@@ -43,10 +43,12 @@ TACHIKOMA_CLI_TGZ="$TACHIKOMA_PACK_DIR/hjqcan-tachikoma-cli-$TACHIKOMA_VERSION.t
 tar -xOzf "$TACHIKOMA_CORE_TGZ" package/package.json | bun -e '
   const manifest = await Bun.stdin.json();
   const expected = {
-    "@earendil-works/pi-agent-core": "1.2.0",
-    "@earendil-works/pi-ai": "1.2.0",
-    "@earendil-works/pi-coding-agent": "1.2.0",
+    "@earendil-works/pi-agent-core": "1.7.0",
+    "@earendil-works/pi-ai": "1.7.0",
+    "cross-spawn": "7.1.2",
+    "minimatch": "11.0.10",
     goodmemory: "0.8.2",
+    typebox: "1.3.27",
   };
   for (const [name, version] of Object.entries(expected)) {
     if (manifest.dependencies?.[name] !== version) {
@@ -142,6 +144,32 @@ test "$(head -n 1 "$TACHIKOMA_UNPACK_DIR/package/dist/cli.js")" = '#!/usr/bin/en
     if (typeof protocol.PROTOCOL_VERSION !== "number" || typeof core.VERSION !== "string") {
       throw new Error("Node ESM import surface mismatch");
     }
+  '
+  # Resolve from the installed SDK and MCP as the sidecar does, including the
+  # unbundled upstream process entry points (which a lockfile audit cannot see).
+  bun -e '
+    import assert from "node:assert/strict";
+    import { existsSync, realpathSync } from "node:fs";
+    import { createRequire } from "node:module";
+    import { dirname, join } from "node:path";
+    const resolve = (name, importer) => realpathSync(Bun.resolveSync(name, importer));
+    const coreDist = dirname(resolve("@hjqcan/tachikoma-core", process.cwd()));
+    const sdk = dirname(dirname(resolve("@earendil-works/pi-coding-agent", coreDist)));
+    const mcp = dirname(dirname(resolve("@earendil-works/pi-mcp", sdk)));
+    for (const [dir, name] of [[sdk, "pi-coding-agent"], [mcp, "pi-mcp"]]) {
+      assert.equal(dir, join(coreDist, "node_modules", "@earendil-works", name));
+      assert.equal((await Bun.file(resolve("cross-spawn/package.json", dir)).json()).version, "7.1.2");
+    }
+    assert.equal((await Bun.file(resolve("minimatch/package.json", sdk)).json()).version, "11.0.10");
+    const requireFromSdk = createRequire(join(sdk, "dist/index.js"));
+    const child = requireFromSdk("cross-spawn").sync("node", ["-e", "process.stdout.write(process.argv[1])", "第一卷 雾港"], { encoding: "utf8" });
+    assert.equal(child.status, 0);
+    assert.equal(child.stdout, "第一卷 雾港");
+    const manifest = await Bun.file(join(sdk, "package.json")).json();
+    assert.equal(manifest.bin.pi, "dist/cli.js");
+    assert.ok(existsSync(join(sdk, manifest.bin.pi)));
+    assert.equal(resolve("@earendil-works/pi-coding-agent/rpc-entry", coreDist), join(sdk, "dist/rpc-entry.js"));
+    assert.ok(!existsSync(join(sdk, "dist/bundle")));
   '
   test -x ./node_modules/.bin/tachikoma-engined
   test "$(head -n 1 ./node_modules/.bin/tachikoma-engined)" = '#!/usr/bin/env bun'

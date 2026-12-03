@@ -9,7 +9,7 @@
  * 补发合成 message_complete{failed}——合成帧同样入 WAL，保证重放游标一致。
  */
 
-import { access, appendFile, mkdir, readFile, rename, unlink } from 'node:fs/promises';
+import { access, appendFile, mkdir, readFile, rename, rm, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { ChatEventWire, SessionEventFrame } from '@hjqcan/tachikoma-protocol';
 import { FRAME_VERSION, parseSessionEventFrame } from '@hjqcan/tachikoma-protocol';
@@ -18,6 +18,9 @@ export class SessionWal {
   private nextSeq = 1;
   private chain: Promise<void> = Promise.resolve();
   private frames: SessionEventFrame[] = [];
+  private readonly startedTurns = new Set<string>();
+  // A port can begin model work before its first WAL append succeeds.
+  readonly unconfirmedSends = new Set<string>();
 
   private constructor(
     private readonly path: string,
@@ -59,7 +62,7 @@ export class SessionWal {
       }
       const parsed = parseSessionEventFrame(raw);
       if (parsed.ok && parsed.known) {
-        wal.frames.push(parsed.frame);
+        wal.record(parsed.frame);
         wal.nextSeq = Math.max(wal.nextSeq, parsed.frame.seq + 1);
       } else if (parsed.ok) {
         // 未知事件（未来版本写入的）：保 seq 游标，不进已知帧列表。
@@ -116,8 +119,10 @@ export class SessionWal {
       event,
     };
     this.nextSeq += 1;
-    this.frames.push(frame);
-    const write = this.chain.then(() => appendFile(this.path, `${JSON.stringify(frame)}\n`));
+    const write = this.chain.then(async () => {
+      await appendFile(this.path, `${JSON.stringify(frame)}\n`);
+      this.record(frame);
+    });
     this.chain = write.catch(() => undefined);
     return write.then(() => frame);
   }
@@ -126,16 +131,70 @@ export class SessionWal {
     return this.frames.filter((frame) => frame.seq > fromSeq);
   }
 
-  /** 会话删除时销毁账本：等在途写入落定后删文件（幂等） */
-  async destroy(): Promise<void> {
+  get lastReplaySeq(): number {
+    return this.frames.at(-1)?.seq ?? 0;
+  }
+
+  private record(frame: SessionEventFrame): void {
+    this.frames.push(frame);
+    const event = frame.event;
+    if (
+      frame.sessionId === this.sessionId &&
+      event.sessionId === this.sessionId &&
+      (event.type === 'user_message' || event.type === 'message_start')
+    ) {
+      this.startedTurns.add(event.turnId);
+      this.unconfirmedSends.delete(event.turnId);
+    }
+  }
+
+  hasStartedTurn(turnId: string): boolean {
+    return this.startedTurns.has(turnId);
+  }
+
+  private discardedSendPath(turnId: string): string {
+    return join(this.path + '.discarded', 'turn-' + encodeURIComponent(turnId));
+  }
+
+  async isSendDiscarded(turnId: string): Promise<boolean> {
+    try {
+      await access(this.discardedSendPath(turnId));
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw error;
+    }
+  }
+
+  // Only an undelivered request gets a marker. mkdir is atomic and retryable, including after restart.
+  discardSend(turnId: string): Promise<void> {
+    const write = this.chain.then(async () => {
+      await mkdir(this.discardedSendPath(turnId), { recursive: true });
+    });
+    this.chain = write.catch(() => undefined);
+    return write;
+  }
+
+  async clearFrames(): Promise<void> {
     await this.chain;
     this.frames = [];
+    this.startedTurns.clear();
     await unlink(this.path).catch(() => undefined);
+  }
+
+  /** Discarded IDs belong to the session, even when its replay frames are rebuilt. */
+  async destroy(): Promise<void> {
+    await this.clearFrames();
+    await rm(this.path + '.discarded', { recursive: true, force: true });
   }
 
   /** 未加载过的会话直接按路径删账本文件（幂等；新旧布局都清） */
   static async delete(dataDir: string, sessionId: string): Promise<void> {
     await unlink(SessionWal.walPath(dataDir, sessionId)).catch(() => undefined);
     await unlink(SessionWal.legacyPath(dataDir, sessionId)).catch(() => undefined);
+    await rm(SessionWal.walPath(dataDir, sessionId) + '.discarded', {
+      recursive: true,
+      force: true,
+    });
   }
 }

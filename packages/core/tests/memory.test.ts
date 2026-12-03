@@ -1,6 +1,7 @@
 import { getCurrentSystemPrompt, fauxAssistantMessage } from '@earendil-works/pi-ai';
 import {
   createDeterministicMemoryExtractor,
+  createFeedbackMemory,
   createGoodMemory,
   createLocalEmbeddingAdapter,
 } from 'goodmemory';
@@ -12,6 +13,7 @@ import { ChatEngine } from '../src';
 import type { ChatEvent, ChatMessageCompleteEvent } from '../src';
 import {
   createChatMemoryRuntime,
+  projectAuthorExcerpts,
   projectMemoryBuckets,
   projectRecalledMemories,
 } from '../src/chat/memory';
@@ -25,6 +27,31 @@ async function collect(events: AsyncIterable<ChatEvent>): Promise<ChatEvent[]> {
   return collected;
 }
 
+it('shows a legacy workspace rule with its unique author source and respects ambiguous or redacted evidence', async () => {
+  const scope = { userId: 'writer', workspaceId: 'book', agentId: 'editor', sessionId: 'review' };
+  const { durable } = await createGoodMemory({ storage: { provider: 'memory' } }).exportMemory({ scope });
+  const rule = '本书里弃用林隐这个名字，容易看成林荫。';
+  const original = '这一章的桥保留。' + rule;
+  const time = '2026-12-01T08:00:00.000Z';
+  const record = createFeedbackMemory({ ...scope, id: 'rule', rule, kind: 'do', appliesTo: 'workspace',
+    tags: ['workspace-feedback'], source: { method: 'explicit', extractedAt: time }, updatedAt: time });
+  const source = { ...scope, id: 'source', schemaVersion: 1 as const, sourceMessageId: 'turn:user',
+    role: 'user' as const, content: original, observedAt: time, ingestedAt: time, contentSha256: 'digest' };
+  const snapshot = { ...durable, feedback: [record], sourceMessages: [source] };
+  const view = (data: typeof durable) => projectAuthorExcerpts(data, scope).get('rule')?.text;
+  expect(view(snapshot)).toBe(original);
+  expect(view({ ...snapshot, sourceMessages: [{ ...source, sessionId: 'another' }] })).toBeUndefined();
+  expect(view({ ...snapshot, sourceMessages: [{ ...source, role: 'assistant' }] })).toBeUndefined();
+  expect(view({ ...snapshot, sourceMessages: [source, { ...source, id: 'replay' }] })).toBe(original);
+  expect(view({ ...snapshot, sourceMessages: [source, { ...source, id: 'other', sourceMessageId: 'another:user' }] })).toBeUndefined();
+  const evidence = { ...scope, id: 'evidence', kind: 'conversation_excerpt' as const, excerpt: rule,
+    source: record.source, linkedMemoryIds: ['rule'], linkedArchiveIds: [], sourceMessageIds: ['turn:user'], sourceRecordIds: ['source'], createdAt: time };
+  const linked = { ...snapshot, feedback: [{ ...record, evidence: ['evidence'] }], evidence: [evidence] };
+  expect(view(linked)).toBe(original);
+  expect(view({ ...linked, evidence: [{ ...evidence, excerpt: '[redacted]' }] })).toBeUndefined();
+  expect(projectRecalledMemories({ evidence: [evidence], metadata: { hits: [{ id: 'evidence', type: 'evidence' }] } })[0]?.preview).toBe(rule);
+});
+
 function complete(events: ChatEvent[]): ChatMessageCompleteEvent {
   const event = events.at(-1);
   expect(event?.type).toBe('message_complete');
@@ -32,6 +59,15 @@ function complete(events: ChatEvent[]): ChatMessageCompleteEvent {
 }
 
 describe('createChatMemoryRuntime 质量档（离线：仅构造，不外呼）', () => {
+  it('单独选择远程提取时仍可用本地检索', () => {
+    const runtime = createChatMemoryRuntime({
+      databasePath: ':memory:',
+      userId: 'local-reader',
+      extractor: { model: 'fixture', baseUrl: 'http://127.0.0.1:1/v1' },
+    });
+    expect(runtime.memory).toBeDefined();
+  });
+
   it('apiKeyEnv 指名却为空：构造期即失败', () => {
     delete process.env.TACHIKOMA_TEST_MEMORY_KEY;
     expect(() =>
@@ -121,6 +157,43 @@ describe('memory projections', () => {
 });
 
 describe('GoodMemory lifecycle', () => {
+  it('supplies only the active session’s recent user text for continuation recall, including after reopen', async () => {
+    const h = await createFauxHarness();
+    try {
+      h.faux.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage('Assistant-only detail.')));
+      const native = createChatMemoryRuntime({ databasePath: ':memory:', userId: 'writer' }).kit;
+      const inputs: string[][] = [];
+      const kit = {
+          ...native,
+          needsWorkspaceFeedbackTopic: (text: string) => ['接着写。', 'Continue.'].includes(text),
+          async beforeModelCall(input: Parameters<GoodMemoryRuntimeKit['beforeModelCall']>[0]) {
+            inputs.push((input.messages ?? []).map((m) => m.content));
+            return native.beforeModelCall(input);
+          },
+      };
+      const engine = new ChatEngine({ dataDir: h.dataDir, model: { provider: h.faux.provider.id, model: 'chat' },
+        memory: { userId: 'writer' } }, { modelRuntime: h.modelRuntime, memoryRuntimeKit: kit });
+      const original = await engine.createSession();
+      const id = original.id;
+      const send = async (s: typeof original, text: string) =>
+        expect(complete(await collect(s.send(text, { skipMemoryWriteback: true }))).status).toBe('success');
+      await send(original, 'Open the scene in a quiet kitchen.');
+      await original.close();
+      const other = await engine.createSession();
+      await send(other, '接着写。');
+      await other.close();
+      const reopened = await engine.openSession(id);
+      expect(reopened).not.toBeNull();
+      await send(reopened!, '接着写。');
+      await send(reopened!, 'Continue.');
+      await reopened!.close();
+      expect(inputs).toEqual([
+        ['Open the scene in a quiet kitchen.'], ['接着写。'],
+        ['Open the scene in a quiet kitchen.', '接着写。'], ['Open the scene in a quiet kitchen.', 'Continue.'],
+      ]);
+    } finally { await h.cleanup(); }
+  });
+
   it('recalls, injects, and writes back through a real temporary SQLite database without network', async () => {
     const harness = await createFauxHarness();
     const originalFetch = globalThis.fetch;
@@ -190,7 +263,7 @@ describe('GoodMemory lifecycle', () => {
       expect(secondSystemPrompt).not.toContain('<recalled_user_context>');
       expect(secondMessages).toContain('<recalled_user_context>');
       expect(secondMessages).toContain('Lin');
-      expect(second.memoryStatus).toMatchObject({ enabled: true, status: 'ready' });
+      expect(second.memoryStatus).toMatchObject({ enabled: true, status: 'empty' });
       expect(second.memoryStatus.databasePath).toEndWith('memory/goodmemory.sqlite');
       expect(networkAttempts).toBe(0);
       await second.close();
@@ -290,7 +363,8 @@ describe('GoodMemory lifecycle', () => {
         const events = await collect(session.send(question));
         expect(complete(events).status).toBe('success');
         expect(events).toContainEqual(
-          expect.objectContaining({ type: 'memory_status', phase: 'writeback', status: 'ready' })
+          expect.objectContaining({ type: 'memory_status', phase: 'writeback', status: 'empty',
+            writeback: expect.objectContaining({ accepted: 0, outcome: 'no_admissible_candidate' }) })
         );
       }
       await session.close();
@@ -603,14 +677,16 @@ describe('GoodMemory lifecycle', () => {
 
   it('injects fragment experiences referenced by recordRefs even when recall has no hits', async () => {
     const harness = await createFauxHarness();
-    let messages = '';
+    const original = '系统经验：上一次 remember 拒绝了两个候选。';
+    let fragment = original;
+    let messages: string[] = [];
     try {
-      harness.faux.setResponses([
-        (context) => {
-          messages = JSON.stringify(context.messages);
+      harness.faux.setResponses(
+        Array.from({ length: 2 }, () => (context) => {
+          messages = context.messages.map((message) => JSON.stringify(message));
           return fauxAssistantMessage('used fragment safely');
-        },
-      ]);
+        })
+      );
       const memoryKit = {
         async sessionStart() {
           return { events: [], state: {}, traceId: 'trace' };
@@ -618,7 +694,7 @@ describe('GoodMemory lifecycle', () => {
         async beforeModelCall() {
           return {
             context: {
-              content: '系统经验：上一次 remember 拒绝了两个候选。',
+              content: fragment,
               estimatedTokens: 12,
               mode: 'fragment',
               omittedSections: [],
@@ -646,7 +722,7 @@ describe('GoodMemory lifecycle', () => {
       const events = await collect(session.send('use fragment'));
 
       expect(complete(events).status).toBe('success');
-      expect(messages).toContain('系统经验：上一次 remember 拒绝了两个候选。');
+      expect(messages.at(-2)).toContain(original);
       expect(events).toContainEqual(
         expect.objectContaining({
           type: 'memory_status',
@@ -662,10 +738,44 @@ describe('GoodMemory lifecycle', () => {
           ],
         })
       );
+      // The record ID stays the same when its text is corrected.
+      fragment = '修订后的经验：上一次 remember 接受了一个候选。';
+      await collect(session.send('use the revised fragment'));
+      expect(messages.join('')).not.toContain(original);
+      expect(messages.at(-2)).toContain(fragment);
+      expect(messages.at(-1)).toContain('use the revised fragment');
       await session.close();
     } finally {
       await harness.cleanup();
     }
+  });
+
+  it('returns actual write counts and preserves a missed explicit request even when a different record was saved', async () => {
+    const harness = await createFauxHarness();
+    try {
+      harness.faux.setResponses([fauxAssistantMessage('Acknowledged.')]);
+      const actual = createChatMemoryRuntime({ databasePath: ':memory:', userId: 'test' }).kit;
+      const kit: GoodMemoryRuntimeKit = {
+        ...actual,
+        async afterModelCall(input) {
+          expect(input.writeback).toMatchObject({ userRequest: 'workspace-feedback' });
+          return { events: [], boundedJobs: [], candidates: [], requestSatisfied: false,
+            trace: { candidateCount: 0, rawTranscriptPersisted: false, rememberCalled: true },
+            rememberResult: { accepted: 1, rejected: 2, events: [], outcome: 'failed', warnings: ['assisted_extraction_failed'] } };
+        },
+      };
+      const engine = new ChatEngine({
+        dataDir: harness.dataDir, model: { provider: harness.faux.provider.id, model: 'chat' },
+      }, { modelRuntime: harness.modelRuntime, memoryRuntimeKit: kit });
+      const session = await engine.createSession();
+      const events = await collect(session.send('Retain the workspace review rule.', { memoryRequest: 'workspace-feedback' }));
+      expect(events[0]).toMatchObject({type: 'user_message', memoryRequest: 'workspace-feedback'});
+      expect(events.at(-2)).toMatchObject({ type: 'memory_status', phase: 'writeback', status: 'degraded',
+        writeback: { request: 'workspace-feedback', satisfied: false, accepted: 1, rejected: 2,
+          outcome: 'failed', warnings: ['assisted_extraction_failed'] } });
+      expect(complete(events).status).toBe('success');
+      await session.close();
+    } finally { await harness.cleanup(); }
   });
 
   it('surfaces writeback failures as write-failed while preserving the answer', async () => {

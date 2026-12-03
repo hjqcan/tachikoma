@@ -6,12 +6,15 @@
 import { z } from 'zod';
 import {
   compactionResultSchema,
+  contextSnapshotSchema,
   memoryRecordSchema,
+  memoryRequestSchema,
   modelListingSchema,
   modelRefSchema,
   sessionSummarySchema,
   thinkingLevelSchema,
   toolsetSchema,
+  textReferenceSchema,
 } from './dto.ts';
 
 export const rpcErrorCodeSchema = z.enum([
@@ -103,6 +106,23 @@ export const RPC_METHODS = {
     result: z.strictObject({ sessions: z.array(sessionSummarySchema) }),
   },
   'session.open': { params: sessionRef, result: sessionSummarySchema },
+  // A live session's last replayable frame while idle; null covers both sending and compaction.
+  'session.recoveryState': {
+    params: sessionRef.extend({ turnId: z.uuid().optional() }),
+    result: z.strictObject({
+      idleAtSeq: z.number().int().nonnegative().nullable(),
+      acceptedTurnId: z.uuid().nullable().optional(),
+    }),
+  },
+  // Resolve one uncertain send on its original engine. An unstarted ID is closed to future delivery.
+  'session.resolveSend': {
+    params: sessionRef.extend({ turnId: z.uuid() }),
+    result: z.strictObject({
+      turnId: z.uuid(),
+      status: z.enum(['accepted', 'discarded', 'pending']),
+      idleAtSeq: z.number().int().nonnegative().nullable(),
+    }),
+  },
   'session.delete': {
     params: sessionRef,
     result: z.strictObject({ deleted: z.boolean() }),
@@ -110,8 +130,16 @@ export const RPC_METHODS = {
   'session.send': {
     params: z.strictObject({
       sessionId: z.string(),
+      turnId: z.uuid().optional(),
       text: z.string().min(1),
+      allowUserInput: z.boolean().optional(),
+      requireApproval: z.boolean().optional(),
+      readOnly: z.boolean().optional(),
+      memoryRequest: memoryRequestSchema.optional(),
+      skipMemoryWriteback: z.literal(true).optional(),
+      workspaceFeedbackExcerpt: z.string().min(1).optional(),
       /** 图片附件（capability 'image-input'）：base64 原文进引擎，事件只留元数据 */
+      references: z.array(textReferenceSchema).optional(),
       images: z
         .array(
           z.strictObject({
@@ -127,6 +155,15 @@ export const RPC_METHODS = {
   'session.abort': {
     params: sessionRef,
     result: z.strictObject({ aborted: z.boolean() }),
+  },
+  'session.respondToUserInput': {
+    params: z.strictObject({
+      sessionId: z.string(),
+      turnId: z.string(),
+      callId: z.string(),
+      answer: z.string().trim().min(1).max(8000),
+    }),
+    result: z.strictObject({ matched: z.boolean() }),
   },
   'session.respondToApproval': {
     params: z.strictObject({
@@ -150,6 +187,29 @@ export const RPC_METHODS = {
     params: z.strictObject({ sessionId: z.string(), title: z.string().min(1) }),
     result: z.strictObject({ title: z.string() }),
   },
+  // Claim the initial draft name using the first accepted user message. A revision
+  // authorizes refining only that preview; identical manual renames invalidate it.
+  'session.prepareTitle': {
+    params: sessionRef.extend({ draftTitle: z.string().min(1).optional() }),
+    result: z.strictObject({ title: z.string().nullable(), revision: z.string().optional() }),
+  },
+  // Without a revision this is an editable suggestion and never writes a title.
+  'session.generateTitle': {
+    params: sessionRef.extend({ locale: z.enum(['zh-CN', 'en']), revision: z.string().optional() }),
+    result: z.strictObject({ title: z.string().nullable() }),
+  },
+  'session.getContext': {
+    params: z.strictObject({ sessionId: z.string() }),
+    result: contextSnapshotSchema,
+  },
+  'session.setContextWindow': {
+    params: z.strictObject({
+      sessionId: z.string(),
+      model: modelRefSchema,
+      tokens: z.number().int().positive().nullable(),
+    }),
+    result: contextSnapshotSchema,
+  },
   'session.compact': {
     params: z.strictObject({ sessionId: z.string(), instructions: z.string().optional() }),
     result: compactionResultSchema,
@@ -166,6 +226,17 @@ export const RPC_METHODS = {
   'memory.forget': {
     params: z.strictObject({ memoryId: z.string() }),
     result: z.strictObject({ forgotten: z.boolean() }),
+  },
+  'memory.saveWorkspaceFeedback': {
+    params: z.strictObject({ text: z.string().trim().min(1) }),
+    result: z.strictObject({ memoryId: z.string().min(1) }),
+  },
+  'memory.setActive': {
+    params: z.strictObject({
+      memoryId: z.string(), memoryType: z.enum(['fact', 'preference', 'feedback']),
+      active: z.boolean(), expectedUpdatedAt: z.string().optional(),
+    }),
+    result: z.strictObject({ applied: z.boolean() }),
   },
   'memory.clear': {
     params: empty,

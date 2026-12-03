@@ -1,5 +1,6 @@
-import { fauxAssistantMessage, fauxToolCall, Type } from '@earendil-works/pi-ai';
+import { fauxAssistantMessage, fauxToolCall } from '@earendil-works/pi-ai';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
+import { Type } from 'typebox';
 import { describe, expect, it } from 'bun:test';
 import { ChatEngine } from '../src';
 import type { ChatEngineConfig, ChatEvent } from '../src';

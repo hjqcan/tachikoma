@@ -21,9 +21,18 @@ export const usageFixture: Usage = {
 };
 
 export const eventFixtures: ChatEventWire[] = [
+  {
+    ...base,
+    type: 'user_input_requested',
+    callId: 'c',
+    question: '𠀀'.repeat(400) + '?',
+    options: ['A', 'B'],
+  },
+  { ...base, type: 'user_input_resolved', callId: 'c', answer: 'another ending' },
   { ...base, type: 'message_start', messageId: 'message-1' },
   { ...base, type: 'message_delta', messageId: 'message-1', text: '你好' },
   { ...base, type: 'reasoning_delta', messageId: 'message-1', text: '思考中' },
+  { ...base, type: 'tool_input_progress', callId: 'writing', tool: 'write', characters: 524 },
   { ...base, type: 'retry', attempt: 1, maxAttempts: 3, delayMs: 200, error: 'rate limited' },
   { ...base, type: 'compaction', phase: 'start', reason: 'threshold' },
   {

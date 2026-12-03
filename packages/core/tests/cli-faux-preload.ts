@@ -1,5 +1,5 @@
 import { fauxAssistantMessage, fauxProvider } from '@earendil-works/pi-ai';
-import { ModelRuntime } from '@earendil-works/pi-coding-agent';
+import { ModelRuntime } from './packaged-model-runtime.ts';
 
 const modelRuntime = await ModelRuntime.create({
   allowModelNetwork: false,

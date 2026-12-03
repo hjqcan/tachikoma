@@ -14,7 +14,7 @@ async function complete(session: ChatSession, text: string): Promise<void> {
   if (statuses.some((event) => ['degraded', 'write-failed', 'disabled'].includes(event.status)))
     throw new Error(JSON.stringify({ input: text, statuses }));
   expect(
-    statuses.some((event) => event.phase === 'writeback' && event.status === 'ready')
+    statuses.some((event) => event.phase === 'writeback' && ['ready', 'empty'].includes(event.status))
   ).toBeTrue();
 }
 
