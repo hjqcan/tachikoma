@@ -26,6 +26,19 @@ import {
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 
+function agyConfig(input: string): NonNullable<ChatEngineConfig['agyCli']> {
+  const value = JSON.parse(input);
+  if (
+    typeof value?.executable !== 'string' ||
+    !value.executable ||
+    !Array.isArray(value.models) ||
+    !value.models.length ||
+    !value.models.every((id: unknown) => typeof id === 'string' && id.trim())
+  )
+    throw new Error('Invalid TACHIKOMA_AGY_CLI configuration.');
+  return { executable: value.executable, models: [...new Set<string>(value.models)] };
+}
+
 export interface EnginedOptions {
   dataDir: string;
   engineConfig: ChatEngineConfig;
@@ -103,6 +116,7 @@ export function enginedOptionsFromEnv(
   return {
     dataDir,
     engineConfig: {
+      ...(env.TACHIKOMA_AGY_CLI && { agyCli: agyConfig(env.TACHIKOMA_AGY_CLI) }),
       ...(env.TACHIKOMA_CONTEXT_POLICIES && {
         contextDefaults: contextDefaultsSchema.parse(JSON.parse(env.TACHIKOMA_CONTEXT_POLICIES)),
       }),

@@ -49,6 +49,19 @@ it('shows a legacy workspace rule with its unique author source and respects amb
   const linked = { ...snapshot, feedback: [{ ...record, evidence: ['evidence'] }], evidence: [evidence] };
   expect(view(linked)).toBe(original);
   expect(view({ ...linked, evidence: [{ ...evidence, excerpt: '[redacted]' }] })).toBeUndefined();
+  const previous = { ...record, lifecycle: 'superseded' as const, supersededBy: 'version' };
+  const edited = { ...record, id: 'version', rule: '新角色、化名和艺名均另取名字。', evidence: ['review'],
+    source: { ...record.source, method: 'confirmed' as const } };
+  const review = { ...evidence, id: 'review', kind: 'correction_context' as const,
+    excerpt: '助手整理的执行写法。', source: edited.source, sourceRecordIds: [], linkedMemoryIds: [previous.id, edited.id] };
+  const versions = { ...snapshot, feedback: [previous, edited], evidence: [review] };
+  const reviewed = (data: typeof durable) => projectAuthorExcerpts(data, scope).get(edited.id)?.text;
+  expect(reviewed(versions)).toBe(original);
+  expect(reviewed({ ...versions, feedback: [{ ...previous, evidence: [evidence.id] }, edited],
+    evidence: [review, evidence] })).toBe(original);
+  expect(reviewed({ ...versions, sourceMessages: [] })).toBeUndefined();
+  expect(reviewed({ ...versions, feedback: [edited] })).toBeUndefined();
+  expect(reviewed({ ...versions, evidence: [{ ...review, workspaceId: 'another' }] })).toBeUndefined();
   expect(projectRecalledMemories({ evidence: [evidence], metadata: { hits: [{ id: 'evidence', type: 'evidence' }] } })[0]?.preview).toBe(rule);
 });
 

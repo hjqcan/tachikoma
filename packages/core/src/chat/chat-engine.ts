@@ -19,6 +19,7 @@ import { homedir, userInfo } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 
 import { base64Bytes, ChatSession } from './chat-session.ts';
+import { agyProvider } from './agy-provider.ts';
 import type { ChatMemoryBinding } from './chat-session.ts';
 import { USER_INPUT_TOOL, UserInput } from './user-input.ts';
 import { createLoopGuardExtension } from './loop-guard.ts';
@@ -232,13 +233,28 @@ export class ChatEngine {
         : undefined;
     this.injectedMemoryKit = options.memoryRuntimeKit;
     const configDir = resolve(config.configDir ?? this.dataDir);
-    this.modelRuntimePromise = options.modelRuntime
+    const runtime = options.modelRuntime
       ? Promise.resolve(options.modelRuntime)
       : ModelRuntime.create({
           allowModelNetwork: false,
           refreshOnCreate: false,
           modelsPath: join(configDir, 'models.json'),
         });
+    const agy = config.agyCli;
+    this.modelRuntimePromise = agy
+      ? runtime.then((models) => {
+          models.registerNativeProvider(
+            agyProvider(agy, (id) => {
+              const policy =
+                config.contextDefaults?.models[JSON.stringify(['antigravity-cli', id])] ??
+                config.contextDefaults?.fallback;
+              // CLI discovery has no capacity metadata. Use the configured working budget.
+              return policy?.windowTokens ?? 128_000;
+            })
+          );
+          return models;
+        })
+      : runtime;
   }
 
   async createSession(init: ChatSessionInit = {}): Promise<ChatSession> {

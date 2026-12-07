@@ -85,3 +85,25 @@ Token cost: zero until a repeat chain forms; then one short block per threshold 
 User visibility (deliberate): the CLI renders tool results as a summary line (`ok (N chars)`), so
 the reminder is invisible there; the desktop's expandable tool output shows the raw tag — what you
 see is exactly what the model saw. No consumer special-cases the tag.
+
+## 5. Antigravity CLI
+
+When the host selects an `antigravity-cli` model, each headless `agy` request receives the current
+system prompt, available tool definitions, and projected conversation as JSON. The conversation
+includes assistant text, tool calls and their results. A fixed instruction asks for either a reply
+or one named host tool with arguments. The final instruction identifies the host-selected model
+(or the account default) and asks for the latest user request with its subsequent tool results.
+Tachikoma executes approved tool calls and includes their results in the next request.
+
+Inputs up to 160 KiB use one native turn. Tool-free inputs in this range receive plain text.
+For longer inputs, agy 1.5.25 can silently truncate a single user message even when the model has
+space. The provider sends consecutive UTF-8 fragments through stdin in the same native conversation.
+The CLI acknowledges each fragment using a unique receipt at its end. Only the verified last
+response can emit assistant text or a host tool call. The acknowledgements stay inside the native
+CLI invocation. Interrupting an import cancels the invocation.
+
+The input cost includes the serialized transcript and tool definitions on each call. Long inputs
+use an extra native turn for each preparatory fragment. The provider reports the final native
+turn's context usage and cache reads. Short requests retain a stable instruction prefix for the
+same model and tool set. A new host model request gets a fresh native conversation and fresh
+receipts, which change the cacheable prefix after the first fragment.

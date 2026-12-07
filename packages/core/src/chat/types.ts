@@ -72,6 +72,8 @@ export interface ChatContextDefaults {
 }
 
 export interface ChatEngineConfig {
+  /** Opt-in local Antigravity CLI. Pi retains the transcript and tool grants. */
+  agyCli?: import('./agy-provider.ts').AgyCliConfig;
   contextDefaults?: ChatContextDefaults;
 
   /**

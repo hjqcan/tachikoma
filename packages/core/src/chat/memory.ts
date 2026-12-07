@@ -184,9 +184,10 @@ export function projectAuthorExcerpts(durable: ExportMemoryResult['durable'], sc
     else bySession.set(source.sessionId, [source]);
   }
   const rules = new Map(durable.feedback.filter((r) => owns(r) && r.appliesTo === 'workspace' &&
-    r.source.method === 'explicit' && r.tags?.includes('workspace-feedback')).map((r) => [r.id, r]));
+    r.tags?.includes('workspace-feedback')).map((r) => [r.id, r]));
   const excerpts = new Map<string, { text: string; sessionId?: string }>();
   const linked = new Set<string>();
+  const revisions = new Map<string, string>();
   const store = (id: string, text: string, sessionId?: string, rule?: string) => {
     if (text.length > 480) {
       const start = rule ? Math.max(0, text.indexOf(rule) - 60) : 0;
@@ -195,6 +196,16 @@ export function projectAuthorExcerpts(durable: ExportMemoryResult['durable'], sc
     excerpts.set(id, { text, ...(sessionId && { sessionId }) });
   };
   for (const e of durable.evidence) {
+    if (owns(e) && e.kind === 'correction_context' && e.source.method === 'confirmed' && e.linkedMemoryIds.length === 2) {
+      const previous = e.linkedMemoryIds.map((id) => rules.get(id)).find((r) => r?.lifecycle === 'superseded' &&
+        r.supersededBy && e.linkedMemoryIds.includes(r.supersededBy));
+      const next = previous?.supersededBy ? rules.get(previous.supersededBy) : undefined;
+      if (previous && next?.source.method === 'confirmed' && next.evidence?.includes(e.id) &&
+          previous.sessionId === next.sessionId && previous.kind === next.kind) {
+        revisions.set(previous.id, next.id);
+        continue; // A review receipt supplies lineage. Its editorial wording is not an author quote.
+      }
+    }
     for (const id of e.linkedMemoryIds) linked.add(id);
     if (!owns(e) || e.kind !== 'conversation_excerpt' || e.sourceRecordIds?.length !== 1 || !e.excerpt) continue;
     const source = byId.get(e.sourceRecordIds[0]!);
@@ -202,7 +213,7 @@ export function projectAuthorExcerpts(durable: ExportMemoryResult['durable'], sc
     const clipped = e.excerpt.length > 16 && e.excerpt.endsWith('...') ? e.excerpt.slice(0, -3) : undefined;
     for (const id of e.linkedMemoryIds) {
       const rule = rules.get(id);
-      if (rule && rule.sessionId === source.sessionId && rule.evidence?.includes(e.id) &&
+      if (rule?.source.method === 'explicit' && rule.sessionId === source.sessionId && rule.evidence?.includes(e.id) &&
           (e.excerpt === rule.rule || (clipped && rule.rule.startsWith(clipped))) && source.content.includes(rule.rule)) {
         store(id, source.content, source.sessionId, rule.rule);
       } else if (source.content.includes(e.excerpt) || (clipped && source.content.startsWith(clipped))) {
@@ -213,7 +224,7 @@ export function projectAuthorExcerpts(durable: ExportMemoryResult['durable'], sc
   // Earlier releases stored confirmed rules without evidence IDs. Match verbatim only
   // within their originating session; multiple author messages leave attribution ambiguous.
   for (const rule of rules.values()) {
-    if (!rule.sessionId || !rule.rule || rule.evidence?.length || linked.has(rule.id)) continue;
+    if (rule.source.method !== 'explicit' || !rule.sessionId || !rule.rule || rule.evidence?.length || linked.has(rule.id)) continue;
     const matches = (bySession.get(rule.sessionId) ?? []).filter((s) =>
       s.content.trim() === rule.rule || (rule.rule.length >= 12 && s.content.includes(rule.rule)));
     const first = matches[0];
@@ -221,6 +232,15 @@ export function projectAuthorExcerpts(durable: ExportMemoryResult['durable'], sc
     if (first && matches.every((s) => s === first ||
       (first.sourceMessageId && s.sourceMessageId === first.sourceMessageId && s.content === first.content))) {
       store(rule.id, first.content, rule.sessionId, rule.rule);
+    }
+  }
+  for (const root of rules.values()) {
+    const quote = excerpts.get(root.id);
+    if (root.source.method !== 'explicit' || !quote) continue;
+    let next = revisions.get(root.id);
+    while (next && !excerpts.has(next)) {
+      excerpts.set(next, quote);
+      next = revisions.get(next);
     }
   }
   return excerpts;
