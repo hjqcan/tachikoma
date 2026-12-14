@@ -54,6 +54,7 @@ describe('pi JSONL session ownership', () => {
       const preview = session.prepareTitle('新会话', opening);
       expect(preview.title).toBe('雾港 ' + '🌙'.repeat(37));
       expect(preview.revision).toBeTruthy();
+      expect((await engine.listSessions())[0]?.titleIsPreview).toBeTrue();
       expect(session.prepareTitle(undefined, '')).toEqual(preview);
       const generated = session.generateTitle('zh-CN', preview.revision);
       expect(session.generateTitle('zh-CN', preview.revision)).toBe(generated);
@@ -64,6 +65,7 @@ describe('pi JSONL session ownership', () => {
       expect(await session.generateTitle('zh-CN')).toBe('灯塔熄灭之夜');
       expect(material).toContain('灯塔已熄。');
       expect(session.title).toBe('雾港灯塔的熄灭');
+      expect((await engine.listSessions())[0]?.titleIsPreview).toBeUndefined();
       expect(harness.faux.state.callCount).toBe(3);
       expect(await engine.history(session.id)).toEqual(history);
       await session.close();
@@ -71,6 +73,42 @@ describe('pi JSONL session ownership', () => {
       expect(restored?.title).toBe('雾港灯塔的熄灭');
       expect(restored?.prepareTitle('新会话', opening).revision).toBeUndefined();
       await restored?.close();
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
+  it('lists only the opening preview across a restart and respects a byte-identical rename', async () => {
+    const harness = await createFauxHarness();
+    try {
+      const start = () =>
+        new ChatEngine(
+          {
+            dataDir: harness.dataDir,
+            model: { provider: harness.faux.provider.id, model: 'chat' },
+            memory: false,
+          },
+          { modelRuntime: harness.modelRuntime }
+        );
+      const engine = start();
+      const session = await engine.createSession({ title: 'Untitled', persistEmpty: true });
+      harness.faux.setResponses([fauxAssistantMessage('Done')]);
+      const opening = 'The first message '.repeat(5);
+      const preview = session.prepareTitle('Untitled', opening);
+      expect((await engine.listSessions())[0]?.titleIsPreview).toBeUndefined();
+      await drain(session.send(opening));
+      await session.close();
+      const restarted = start();
+      expect((await restarted.listSessions())[0]).toMatchObject({
+        title: preview.title,
+        titleIsPreview: true,
+      });
+      const reopened = await restarted.openSession(session.id);
+      if (!reopened || !preview.title) throw new Error('Expected the persisted preview');
+      reopened.rename(preview.title);
+      await reopened.close();
+      expect((await restarted.listSessions())[0]?.titleIsPreview).toBeUndefined();
+      expect(harness.faux.state.callCount).toBe(1);
     } finally {
       await harness.cleanup();
     }

@@ -19,6 +19,7 @@ import { homedir, userInfo } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 
 import { base64Bytes, ChatSession } from './chat-session.ts';
+import { isOpeningPreview } from './session-title.ts';
 import { agyProvider } from './agy-provider.ts';
 import type { ChatMemoryBinding } from './chat-session.ts';
 import { USER_INPUT_TOOL, UserInput } from './user-input.ts';
@@ -494,6 +495,9 @@ export class ChatEngine {
         summaries.push({
           sessionId: info.id,
           ...(info.name ? { title: info.name } : {}),
+          ...(info.name && isOpeningPreview(manager, info.name, info.firstMessage)
+            ? { titleIsPreview: true as const }
+            : {}),
           createdAt: info.created.getTime(),
           updatedAt: info.modified.getTime(),
           messageCount: info.messageCount,

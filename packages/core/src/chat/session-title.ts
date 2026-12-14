@@ -17,6 +17,37 @@ function excerpt(text: string, limit: number): string {
   return result.trimEnd();
 }
 
+function previewTitle(opening: string): string {
+  // Listing can revisit many long messages. Stop at the same normalized 40-code-point preview.
+  let title = '';
+  let remaining = TITLE_LIMIT;
+  for (const character of opening) {
+    const space = /\s/u.test(character);
+    if (space && (!title || title.endsWith(' '))) continue;
+    title += space ? ' ' : character;
+    if (--remaining === 0) break;
+  }
+  return title.trimEnd();
+}
+
+/** Reuse the already loaded transcript. Every rename, even to the same title, appends another entry. */
+export function isOpeningPreview(
+  manager: AgentSession['sessionManager'],
+  title: string,
+  opening: string
+): boolean {
+  if (title !== previewTitle(opening)) return false;
+  const entries = manager.getEntries();
+  const names = entries.filter((entry) => entry.type === 'session_info');
+  const initial = names[0];
+  if (!initial?.name || initial.name === title || names.length !== 2 || names[1]?.name !== title)
+    return false;
+  const firstUser = entries.findIndex(
+    (entry) => entry.type === 'message' && entry.message.role === 'user'
+  );
+  return firstUser > entries.indexOf(initial);
+}
+
 function quoteData(text: string): string {
   return text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 }
@@ -54,7 +85,7 @@ export class SessionTitles {
       entries.findLast((entry) => entry.type === 'session_info') !== first
     )
       return { title };
-    const preview = excerpt(opening.replace(/\s+/gu, ' ').trim(), TITLE_LIMIT);
+    const preview = previewTitle(opening);
     this.session.setSessionName(preview);
     const revision = this.session.sessionManager.getLeafId()!;
     this.candidate = {

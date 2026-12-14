@@ -32,6 +32,7 @@ export type {
   ChatMessageDeltaEvent,
   ChatMessageStartEvent,
   ChatModelListing,
+  ChatModelProgressEvent,
   ChatModelRef,
   ChatReasoningDeltaEvent,
   ChatRetryEvent,

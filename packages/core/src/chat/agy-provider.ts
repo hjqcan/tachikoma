@@ -4,11 +4,13 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { buildAgyPrompt, type AgyPromptPart } from './agy-prompt.ts';
+import type { StreamFn } from '@earendil-works/pi-agent-core';
+import { buildAgyPrompt, MAX_AGY_READS, type AgyPromptPart } from './agy-prompt.ts';
+import { agyObject, invalidOutput } from './agy-output.ts';
+import type { ChatModelProgressEvent } from './types.ts';
 import {
   createAssistantMessageEventStream,
   createProvider,
-  parseStreamingJson,
   type AssistantMessage,
   type Model,
   type StreamFunction,
@@ -22,6 +24,34 @@ export interface AgyCliConfig {
 }
 
 const provider = 'antigravity-cli';
+const START_TIMEOUT = 60_000;
+const PART_TIMEOUT = 610_000;
+const EXIT_TIMEOUT = 15_000;
+
+// Only these locally constructed observations may cross the turn boundary.
+// Never forward a CLI payload or the unverified fields inside a step_update.
+class AgyProgress {
+  constructor(
+    readonly phase: ChatModelProgressEvent['phase'],
+    readonly part: number,
+    readonly parts: number,
+    readonly characters?: number
+  ) {}
+}
+
+export function withAgyProgress(stream: StreamFn, emit: (progress: AgyProgress) => void): StreamFn {
+  return (model, context, options) => {
+    if (model.provider !== provider) return stream(model, context, options);
+    return stream(model, context, {
+      ...options,
+      onProviderStreamEvent(data, source) {
+        if (data instanceof AgyProgress) emit(data);
+        return options?.onProviderStreamEvent?.(data, source);
+      },
+    });
+  };
+}
+
 const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 const responseSchema = {
   type: 'object',
@@ -38,10 +68,17 @@ const responseSchema = {
 const receiptSchema = {
   ...responseSchema,
   properties: {
+    // agy can sort properties alphabetically. "ack" precedes even "action".
+    // The expected value stays at the end of stdin so a clipped input cannot
+    // recover it from a schema enum.
+    ack: {
+      type: 'string',
+      description:
+        'First field. Copy the last line of this input verbatim before generating any other field.',
+    },
     ...responseSchema.properties,
-    receipt: { type: 'string', description: 'The host receipt on the last line of this input' },
   },
-  required: [...responseSchema.required, 'receipt'],
+  required: ['ack', ...responseSchema.required],
 };
 
 interface AgyResult {
@@ -54,24 +91,89 @@ interface AgyResult {
   error?: string;
 }
 
+interface AgyEvent {
+  event?: string;
+  init?: { permission_mode?: string };
+  step_update?: { step_type?: string; text_delta?: string };
+  result?: AgyResult;
+}
+
 interface AgyResponse {
   action: string;
   text?: unknown;
   arguments?: unknown;
-  receipt?: unknown;
+  ack?: unknown;
 }
 
-function responseEnvelope(result: AgyResult, structured: boolean): AgyResponse {
-  if (!structured) return { action: 'reply', text: result.response };
-  const value: unknown = result.structured_output ?? JSON.parse(result.response ?? '');
+function isObject(value: unknown): value is JsonObject {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+// These names are reserved for workspace tools. Only expand their transport
+// envelopes after normal exit. Pi validates, guards and records each native call.
+function toolInputs(
+  { action, arguments: encoded, text }: AgyResponse,
+  writeText: boolean,
+  part: string
+): JsonObject[] {
+  const args = agyObject(encoded, '工具参数', part);
+  if (action === 'write' && (writeText || Object.hasOwn(args, 'contentFrom'))) {
+    const fromText = Object.hasOwn(args, 'contentFrom');
+    const content = fromText ? text : args.content;
+    if (
+      Object.keys(args).length !== 2 ||
+      typeof args.path !== 'string' ||
+      !args.path.trim() ||
+      /[\uD800-\uDFFF]/u.test(args.path) ||
+      (fromText ? !writeText || args.contentFrom !== 'text' : text !== '') ||
+      typeof content !== 'string' ||
+      !content.trim() ||
+      /[\uD800-\uDFFF]/u.test(content)
+    )
+      throw invalidOutput(part, '写入路径或正文缺失，或存在冲突字段');
+    return [{ path: args.path, content }];
+  }
+  if (text !== '') throw invalidOutput(part, '工具请求混入了回复正文');
+  if (action !== 'read' || !Object.hasOwn(args, 'reads')) return [args];
+  const { reads } = args;
   if (
-    !value ||
-    typeof value !== 'object' ||
-    !('action' in value) ||
-    typeof value.action !== 'string'
+    Object.keys(args).length !== 1 ||
+    !Array.isArray(reads) ||
+    reads.length < 2 ||
+    reads.length > MAX_AGY_READS ||
+    !reads.every(
+      (input) =>
+        isObject(input) &&
+        typeof input.path === 'string' &&
+        input.path.trim() &&
+        Object.keys(input).every((key) => key === 'path' || key === 'offset' || key === 'limit') &&
+        [input.offset, input.limit].every(
+          (n) => n === undefined || (typeof n === 'number' && Number.isSafeInteger(n) && n > 0)
+        )
+    )
   )
-    throw new Error('Antigravity CLI 未返回有效的写作结果，请重试。');
-  return value as AgyResponse;
+    throw new Error('Antigravity CLI 返回的批量读取参数无效。');
+  return reads;
+}
+
+function responseEnvelope(result: AgyResult, structured: boolean, part: string): AgyResponse {
+  if (!structured) return { action: 'reply', text: result.response };
+  // The raw display response need not mirror the schema result. Never fall
+  // back to it to rescue a damaged structured response.
+  const value =
+    result.structured_output == null
+      ? agyObject(result.response, '最终回复', part)
+      : agyObject(result.structured_output, '结构化回复', part);
+  const fields = part ? receiptSchema.required : responseSchema.required;
+  if (
+    typeof value.action !== 'string' ||
+    !value.action ||
+    !Object.hasOwn(value, 'arguments') ||
+    typeof value.text !== 'string' ||
+    Object.keys(value).some((key) => !fields.includes(key))
+  )
+    throw invalidOutput(part, '回复字段缺失或冲突');
+  return { action: value.action, text: value.text, arguments: value.arguments, ack: value.ack };
 }
 
 function failure(detail: string) {
@@ -111,8 +213,9 @@ async function runCli(
   model: string,
   parts: AgyPromptPart[],
   structured: boolean,
+  writeText: boolean,
   signal: AbortSignal | undefined,
-  onText: (delta: string) => void
+  report: (progress: AgyProgress) => void | Promise<void>
 ) {
   const cwd = await mkdtemp(join(tmpdir(), 'tachikoma-agy-'));
   try {
@@ -130,8 +233,27 @@ async function runCli(
       `${parts.length * 10}m`,
     ];
     if (model !== 'default') args.push('--model', model);
-    if (structured)
-      args.push('--json-schema', JSON.stringify(parts.length > 1 ? receiptSchema : responseSchema));
+    if (structured) {
+      const schema = parts.length > 1 ? receiptSchema : responseSchema;
+      args.push(
+        '--json-schema',
+        JSON.stringify(
+          writeText
+            ? {
+                ...schema,
+                properties: {
+                  ...schema.properties,
+                  text: {
+                    type: 'string',
+                    description:
+                      'Answer for reply, entire file for write with contentFrom="text", empty for other tools.',
+                  },
+                },
+              }
+            : schema
+        )
+      );
+    }
     const env: NodeJS.ProcessEnv = {};
     for (const [key, value] of Object.entries(process.env)) {
       if (
@@ -173,66 +295,136 @@ async function runCli(
     let result: { envelope: AgyResponse; usage: AgyResult['usage'] } | undefined;
     let nativeConversation: string | undefined;
     let index = 0;
+    const segment = () => (parts.length > 1 ? `第 ${index + 1}/${parts.length} 段，` : '');
+    let characters = 0;
+    let nextReport = 1;
+    let deadline = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const progress = (phase: AgyProgress['phase']) =>
+      report(
+        new AgyProgress(
+          phase,
+          index + 1,
+          parts.length,
+          phase === 'receiving' ? characters : undefined
+        )
+      );
+    function timeoutMessage(cli: boolean) {
+      const stage = !strict
+        ? '未收到启动回执'
+        : result
+          ? '已收到结果，进程未退出'
+          : index < parts.length - 1
+            ? '未收到完整的分段确认'
+            : characters
+              ? '已收到部分回复，未收到完整结果'
+              : '尚未收到回复';
+      const cause = cli ? 'Antigravity CLI 生成超时' : '等待 Antigravity CLI 超时';
+      return `${cause}（${segment()}${stage}）。本次请求已停止，已完成的操作保留。`;
+    }
+    function arm(limit: number) {
+      clearTimeout(timer);
+      timer = setTimeout(() => timeout.abort(new Error(timeoutMessage(false))), limit);
+      timer.unref();
+    }
     const sendPart = () => {
       bound.throwIfAborted();
-      clearTimeout(timer);
-      timer = setTimeout(
-        () => timeout.abort(new Error('Antigravity CLI 响应超时，请重试。')),
-        610_000
-      );
-      timer.unref();
+      characters = 0;
+      nextReport = 1;
+      deadline = Date.now() + PART_TIMEOUT;
+      arm(strict ? PART_TIMEOUT : START_TIMEOUT);
       const line =
         JSON.stringify({ event: 'user', message: { content: parts[index]!.text } }) + '\n';
       if (index === parts.length - 1) child.stdin.end(line);
       else child.stdin.write(line);
+      return progress(strict ? 'waiting' : 'starting');
     };
     try {
-      sendPart();
+      await sendPart();
       for await (const line of createInterface({ input: child.stdout, crlfDelay: Infinity })) {
+        bound.throwIfAborted();
         if (!line.trim()) continue;
-        const event = JSON.parse(line);
+        const event: AgyEvent = agyObject(line, '事件行', segment());
+        if (typeof event.event !== 'string') throw invalidOutput(segment(), '事件类型缺失');
         if (event.event === 'init') {
-          strict = event.init?.permission_mode === 'strict';
-          if (!strict)
+          if (event.init?.permission_mode !== 'strict')
             throw new Error('当前 agy 未启用逐次工具审批，请更新 Antigravity CLI 后重试。');
+          if (!strict) {
+            strict = true;
+            arm(deadline - Date.now());
+            await progress('waiting');
+          }
         }
         if (
+          strict &&
+          !result &&
           event.event === 'step_update' &&
-          // A paged response becomes visible only after its final receipt is verified.
-          parts.length === 1 &&
           event.step_update?.step_type === 'agent_response' &&
           typeof event.step_update.text_delta === 'string'
-        )
-          onText(event.step_update.text_delta);
+        ) {
+          characters += event.step_update.text_delta.length;
+          if (characters >= nextReport) {
+            await progress('receiving');
+            nextReport = Math.max(256, characters * 2);
+          }
+        }
         if (event.event === 'result') {
+          if (result)
+            throw new Error('Antigravity CLI 重复返回了末段结果，本次请求已停止。请在原会话重试。');
           const next: AgyResult | undefined = event.result;
+          if (typeof next?.status !== 'string') throw invalidOutput(segment(), '结果状态缺失');
           // agy can exit 0 with SUCCESS and even a parseable partial reply on its print deadline.
-          if (next?.finished_reason === 'print_timeout')
-            throw new Error('Antigravity CLI 生成超时，已停止本次请求。已完成的操作已保留，可从当前进度继续。');
-          if (next?.status !== 'SUCCESS') throw new Error(failure(String(next?.error ?? stderr)));
+          if (next.finished_reason === 'print_timeout') throw new Error(timeoutMessage(true));
+          if (next.status !== 'SUCCESS') throw new Error(failure(String(next.error ?? stderr)));
+          if (
+            /^(?:length|max_tokens|output_limit|aborted|cancelled|canceled)$/i.test(
+              next.finished_reason ?? ''
+            )
+          )
+            throw invalidOutput(segment(), '搭档报告输出提前结束');
           if (!strict) throw new Error('未收到 Antigravity CLI 的权限回执，请更新 agy 后重试。');
-          const envelope = responseEnvelope(next, structured);
+          const envelope = responseEnvelope(next, structured, segment());
           const expected = parts[index]!.receipt;
           const final = index === parts.length - 1;
           if (expected) {
             if (
-              !next.conversation_id ||
+              typeof next.conversation_id !== 'string' ||
+              !next.conversation_id.trim() ||
               (nativeConversation && next.conversation_id !== nativeConversation)
             )
               throw new Error(
                 'Antigravity CLI 未能在同一会话中收齐对话，本次请求已停止。请在原会话重试。'
               );
             nativeConversation = next.conversation_id;
-            if (envelope.receipt !== expected || (!final && envelope.action !== 'reply'))
+            if (envelope.ack !== expected || (!final && envelope.action !== 'reply')) {
+              const receipt = envelope.ack;
+              const detail =
+                receipt === expected
+                  ? '中间段提前请求了操作'
+                  : receipt == null || (typeof receipt === 'string' && !receipt.trim())
+                    ? '回执为空'
+                    : parts[index - 1]?.receipt === receipt
+                      ? '沿用了前一段的回执'
+                      : '回执与本段不符';
               throw new Error(
-                `Antigravity CLI 未确认完整收到第 ${index + 1}/${parts.length} 段对话，本次请求已停止。请在原会话重试。`
+                `Antigravity CLI 未确认完整收到第 ${index + 1}/${parts.length} 段对话（${detail}），本次请求已停止。请在原会话重试。`
               );
+            }
           }
-          if (final) result = { envelope, usage: next.usage };
-          else {
+          if (
+            structured &&
+            envelope.action === 'reply' &&
+            envelope.arguments !== '' &&
+            Object.keys(agyObject(envelope.arguments, '工具参数', segment())).length
+          )
+            throw invalidOutput(segment(), '普通回复含有工具参数');
+          if (final) {
+            result = { envelope, usage: next.usage };
+            arm(Math.min(EXIT_TIMEOUT, deadline - Date.now()));
+            await progress('closing');
+          } else {
             index++;
-            sendPart();
+            await sendPart();
           }
         }
       }
@@ -241,7 +433,7 @@ async function runCli(
       if (exit === 0 && !result && parts.length > 1)
         throw new Error('Antigravity CLI 在收齐对话前已退出。请在原会话重试。');
       if (exit !== 0 || !result) throw new Error(failure(stderr));
-      return result;
+      return { ...result, part: segment() };
     } finally {
       clearTimeout(timer);
       bound.removeEventListener('abort', stop);
@@ -280,68 +472,50 @@ export function agyProvider(config: AgyCliConfig, windowFor: (id: string) => num
     };
     void (async () => {
       try {
-        const { parts, tools } = buildAgyPrompt(context, model.id);
+        const { parts, tools, writeText } = buildAgyPrompt(context, model.id);
         const structured = tools.length > 0 || parts.length > 1;
         events.push({ type: 'start', partial: out });
-        let raw = '',
-          shown = '';
-        const append = (value: string) => {
-          if (!value.startsWith(shown) || value.length === shown.length) return;
-          if (!shown) {
-            out.content.push({ type: 'text', text: '' });
-            events.push({ type: 'text_start', contentIndex: 0, partial: out });
-          }
-          const delta = value.slice(shown.length);
-          shown = value;
-          out.content[0] = { type: 'text', text: shown };
-          events.push({ type: 'text_delta', contentIndex: 0, delta, partial: out });
-        };
         const result = await runCli(
           config.executable,
           model.id,
           parts,
           structured,
+          writeText,
           options?.signal,
-          (delta) => {
-            raw += delta;
-            if (!structured) return append(raw);
-            const partial = parseStreamingJson<{ action?: string; text?: string }>(raw);
-            if (partial.action === 'reply' && typeof partial.text === 'string')
-              append(partial.text);
-          }
+          (progress) => options?.onProviderStreamEvent?.(progress, model)
         );
         out.usage = cliUsage(result.usage);
         const { envelope } = result;
         if (envelope.action === 'reply') {
           if (typeof envelope.text !== 'string' || !envelope.text.trim())
             throw new Error('Antigravity CLI 未返回正文。');
-          append(envelope.text);
+          // A valid-looking reply delta can be followed by print_timeout or a nonzero exit.
+          events.push({ type: 'text_start', contentIndex: 0, partial: out });
           out.content[0] = { type: 'text', text: envelope.text };
+          events.push({ type: 'text_delta', contentIndex: 0, delta: envelope.text, partial: out });
           events.push({ type: 'text_end', contentIndex: 0, content: envelope.text, partial: out });
         } else {
-          if (shown || !tools.some((t) => t.name === envelope.action))
+          if (!tools.some((t) => t.name === envelope.action))
             throw new Error('Antigravity CLI 返回了本回合未提供的工具。');
-          if (typeof envelope.arguments !== 'string')
-            throw new Error('Antigravity CLI 返回的工具参数无效。');
-          const args: unknown = JSON.parse(envelope.arguments);
-          if (!args || typeof args !== 'object' || Array.isArray(args))
-            throw new Error('Antigravity CLI 返回的工具参数无效。');
-          const call = {
-            type: 'toolCall' as const,
-            id: randomUUID(),
-            name: envelope.action,
-            arguments: args as JsonObject,
-          };
-          out.content.push(call);
+          const inputs = toolInputs(envelope, writeText, result.part);
           out.stopReason = 'toolUse';
-          events.push({ type: 'toolcall_start', contentIndex: 0, partial: out });
-          events.push({
-            type: 'toolcall_delta',
-            contentIndex: 0,
-            delta: envelope.arguments,
-            partial: out,
-          });
-          events.push({ type: 'toolcall_end', contentIndex: 0, toolCall: call, partial: out });
+          for (const [contentIndex, input] of inputs.entries()) {
+            const call = {
+              type: 'toolCall' as const,
+              id: randomUUID(),
+              name: envelope.action,
+              arguments: input,
+            };
+            out.content.push(call);
+            events.push({ type: 'toolcall_start', contentIndex, partial: out });
+            events.push({
+              type: 'toolcall_delta',
+              contentIndex,
+              delta: JSON.stringify(input),
+              partial: out,
+            });
+            events.push({ type: 'toolcall_end', contentIndex, toolCall: call, partial: out });
+          }
         }
         events.push({
           type: 'done',

@@ -52,6 +52,8 @@ describe('round-trip 恒等', () => {
   });
 
   it('帧与 DTO 同样往返恒等', () => {
+    const preview = { ...sessionSummaryFixtures[0], titleIsPreview: true };
+    expect(sessionSummarySchema.parse(preview)).toEqual(preview);
     expect(sessionEventFrameSchema.parse(JSON.parse(JSON.stringify(frameFixture)))).toEqual(
       frameFixture
     );
@@ -77,6 +79,12 @@ describe('round-trip 恒等', () => {
     expect(
       memoryRecordSchema.safeParse({ ...memoryRecordFixtures[0], lifecycle: 'deleted' }).success
     ).toBeFalse();
+  });
+
+  it('生成进度只含阶段和数量，不接受原文、回执值或越界分段', () => {
+    const progress = eventFixtures.find((event) => event.type === 'model_progress');
+    for (const extra of [{ text: 'private' }, { ack: 'private' }, { part: 3 }, { characters: -1 }])
+      expect(chatEventWireSchema.safeParse({ ...progress, ...extra }).success).toBeFalse();
   });
 
   it('缺字段/错类型被拒绝', () => {

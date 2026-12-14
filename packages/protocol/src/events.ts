@@ -54,6 +54,15 @@ export const reasoningDeltaEventSchema = z.strictObject({
   text: z.string(),
 });
 
+export const modelProgressEventSchema = z.strictObject({
+  ...base,
+  type: z.literal('model_progress'),
+  phase: z.enum(['starting', 'waiting', 'receiving', 'closing']),
+  part: z.number().int().positive(),
+  parts: z.number().int().positive(),
+  characters: z.number().int().positive().optional(),
+}).refine((event) => event.part <= event.parts);
+
 export const retryEventSchema = z.strictObject({
   ...base,
   type: z.literal('retry'),
@@ -184,6 +193,7 @@ export const chatEventWireSchema = z.discriminatedUnion('type', [
   messageStartEventSchema,
   messageDeltaEventSchema,
   reasoningDeltaEventSchema,
+  modelProgressEventSchema,
   retryEventSchema,
   compactionEventSchema,
   memoryStatusEventSchema,

@@ -152,6 +152,7 @@ export type MemorySnapshot = z.infer<typeof memorySnapshotSchema>;
 export const sessionSummarySchema = z.strictObject({
   sessionId: z.string(),
   title: z.string().optional(),
+  titleIsPreview: z.literal(true).optional(),
   createdAt: z.number(),
   updatedAt: z.number(),
   messageCount: z.number(),

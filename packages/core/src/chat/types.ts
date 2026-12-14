@@ -1,4 +1,5 @@
 import type { ReferenceMeta, TextReference } from './text-references.ts';
+import type { AgyCliConfig } from './agy-provider.ts';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
 import type { ThinkingLevel } from '@earendil-works/pi-agent-core';
 import type { Usage } from '@earendil-works/pi-ai';
@@ -73,7 +74,7 @@ export interface ChatContextDefaults {
 
 export interface ChatEngineConfig {
   /** Opt-in local Antigravity CLI. Pi retains the transcript and tool grants. */
-  agyCli?: import('./agy-provider.ts').AgyCliConfig;
+  agyCli?: AgyCliConfig;
   contextDefaults?: ChatContextDefaults;
 
   /**
@@ -216,6 +217,7 @@ export interface ChatMemorySnapshot {
 export interface ChatSessionSummary {
   sessionId: string;
   title?: string;
+  titleIsPreview?: true;
   createdAt: number;
   updatedAt: number;
   messageCount: number;
@@ -271,6 +273,16 @@ export interface ChatReasoningDeltaEvent extends BaseChatEvent {
   type: 'reasoning_delta';
   messageId: string;
   text: string;
+}
+
+/** Transport observations only. A segment is confirmed before the next one starts.
+ * Characters include formatting and are never a count of completed manuscript text. */
+export interface ChatModelProgressEvent extends BaseChatEvent {
+  type: 'model_progress';
+  phase: 'starting' | 'waiting' | 'receiving' | 'closing';
+  part: number;
+  parts: number;
+  characters?: number;
 }
 
 export interface ChatRetryEvent extends BaseChatEvent {
@@ -394,6 +406,7 @@ export type ChatEvent =
   | ChatMessageStartEvent
   | ChatMessageDeltaEvent
   | ChatReasoningDeltaEvent
+  | ChatModelProgressEvent
   | ChatRetryEvent
   | ChatCompactionEvent
   | ChatMemoryStatusEvent

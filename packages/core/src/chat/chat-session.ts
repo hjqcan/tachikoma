@@ -9,6 +9,7 @@ import type { GoodMemoryRuntimeKit, RuntimeKitMessage } from 'goodmemory/runtime
 import { randomUUID } from 'node:crypto';
 
 import { USER_INPUT_TOOL, type UserInput } from './user-input.ts';
+import { withAgyProgress } from './agy-provider.ts';
 import { SessionContext } from './session-context.ts';
 import { SessionTitles } from './session-title.ts';
 import { EventQueue } from './event-queue.ts';
@@ -487,6 +488,18 @@ export class ChatSession {
     const unsubscribe = this.agentSession.subscribe((event) => {
       finalMessage = this.handlePiEvent(event, turnId, messageId, emit, finalMessage, toolInputs);
     });
+    const { agent } = this.agentSession;
+    const stream = this.model.provider === 'antigravity-cli' ? agent.streamFunction : undefined;
+    if (stream) {
+      // Capture the owning turn. A late callback must not attach to a later send.
+      agent.streamFunction = withAgyProgress(stream, ({ phase, part, parts, characters }) => {
+        if (terminalSent || this.activeTurnId !== turnId || this.promptMemoryContext.abortRequested) return;
+        emit({
+          type: 'model_progress', sessionId: this.id, turnId, timestamp: Date.now(),
+          phase, part, parts, ...(characters !== undefined && { characters }),
+        });
+      });
+    }
 
     try {
       this.throwIfTurnAborted();
@@ -587,6 +600,7 @@ export class ChatSession {
       emit(complete);
       terminalSent = true;
     } finally {
+      if (stream) agent.streamFunction = stream;
       userInput?.end();
       if (options.readOnly || userInput) this.agentSession.setActiveToolsByName(originalTools);
       unsubscribe();
